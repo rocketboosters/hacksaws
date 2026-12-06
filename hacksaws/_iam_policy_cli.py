@@ -19,6 +19,7 @@ import tempfile
 import uuid
 from collections.abc import Mapping
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from dataclasses import replace
 from io import StringIO
@@ -34,6 +35,7 @@ from rich.console import Console
 
 from hacksaws import _configs
 from hacksaws import _credential_source
+from hacksaws import _iam_cleanup
 from hacksaws import _iam_recovery
 from hacksaws import _output
 from hacksaws import _policies
@@ -2700,20 +2702,41 @@ def _list(
         else PolicyScope.LOCAL
     )
     # ListPolicies never returns tags, and adopted policies keep their original
-    # path, so the managed view reads tags for every customer-managed policy
-    # rather than trusting the configured path prefix.
-    policies = service.list_policies(scope=scope, include_tags=True)
+    # path, so ownership needs a tag read per customer-managed policy. List
+    # without tags, apply the patterns, and read tags only for the survivors.
     patterns = args.patterns or ["*"]
     policies = tuple(
         item
-        for item in policies
-        if (not managed_only or item.owned)
-        and any(
+        for item in service.list_policies(scope=scope, include_tags=False)
+        if any(
             fnmatch.fnmatchcase(item.name.casefold(), pattern.casefold())
             or fnmatch.fnmatchcase(item.arn.value.casefold(), pattern.casefold())
             for pattern in patterns
         )
     )
+    # AWS-managed policies never get tag reads.
+    customer = tuple(
+        item for item in policies if item.arn.kind is PolicyKind.CUSTOMER_MANAGED
+    )
+    tagged: dict[str, ManagedPolicyRecord] = {}
+    if customer:
+        with ThreadPoolExecutor(max_workers=_iam_cleanup.INVENTORY_WORKERS) as pool:
+            tagged = {
+                item.arn.value: result
+                for item, result in zip(
+                    customer,
+                    pool.map(
+                        lambda item: _iam_cleanup.inventory_read(
+                            lambda: service.with_tags(item)
+                        ),
+                        customer,
+                    ),
+                    strict=True,
+                )
+            }
+    policies = tuple(tagged.get(item.arn.value, item) for item in policies)
+    if managed_only:
+        policies = tuple(item for item in policies if item.owned)
     wide = bool(args.wide)
     columns = ["Name", "Kind", "Owner", "Attached"]
     if wide:
@@ -2751,6 +2774,12 @@ def _list(
         "legend": dict(legend),
     }
     text = _table(columns, rows, legend=legend)
+    if not rows:
+        text += "\n" + (
+            "No hacksaws-managed policies matched."
+            if managed_only
+            else "No policies matched."
+        )
     if managed_only:
         text += f"\n{MANAGED_POLICY_HINT}"
     return _configs.Result("IAM_POLICY_LIST", text, data=data)

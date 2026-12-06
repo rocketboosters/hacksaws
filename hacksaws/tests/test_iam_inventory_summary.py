@@ -495,3 +495,26 @@ def test_cli_query_distinguishes_default_and_explicit_all_account_origins() -> N
 
     assert all_resources.origins == frozenset()
     assert created_only.origins == frozenset({cleanup.OwnershipOrigin.CREATED})
+
+
+def test_owned_view_drops_service_linked_roles_before_any_read() -> None:
+    linked = role("AWSServiceRoleForX", path="/aws-service-role/x/")
+    summaries = (role("Mine"), linked)
+    roles_api = RoleService(summaries, summaries)
+    query = cleanup.InventoryQuery(
+        resource_types=frozenset({cleanup.ResourceType.ROLE}),
+    )
+
+    owned = service(roles_api, PolicyService()).inventory_summary(query)
+
+    assert roles_api.summary_calls == ["Mine"]
+    assert [item.name for item in owned.items] == ["Mine"]
+
+    roles_api = RoleService(summaries, summaries)
+    widened = service(roles_api, PolicyService()).inventory_summary(
+        cleanup.InventoryQuery(
+            resource_types=frozenset({cleanup.ResourceType.ROLE}), all_account=True
+        )
+    )
+    assert set(roles_api.summary_calls) == {"Mine", "AWSServiceRoleForX"}
+    assert {item.name for item in widened.items} == {"Mine", "AWSServiceRoleForX"}

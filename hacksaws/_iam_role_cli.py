@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -20,6 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 from urllib.parse import quote
 
 import yaml
@@ -29,6 +31,7 @@ from botocore.exceptions import ClientError
 from hacksaws import _audit
 from hacksaws import _credential_source
 from hacksaws import _duration as duration_parser
+from hacksaws import _iam_cleanup
 from hacksaws import _iam_managed_policies as managed
 from hacksaws import _iam_policy_cli as policy_cli
 from hacksaws import _iam_policy_documents as documents
@@ -1574,7 +1577,6 @@ def _matches(role: roles.RoleSnapshot, patterns: Iterable[str]) -> bool:
     )
 
 
-_LIST_WORKERS = 8
 MANAGED_HINT = "Showing hacksaws-managed {noun}. Use --all to include everything."
 
 
@@ -1582,8 +1584,19 @@ def _service_role(role: roles.RoleSnapshot) -> bool:
     return role.path.startswith("/aws-service-role/")
 
 
+def _read_or_warn(
+    operation: Callable[[], Any], name: str, warnings: list[str]
+) -> roles.RoleSnapshot | None:
+    """Run a bounded, transient-retrying read; a failure omits that role."""
+    try:
+        return cast("roles.RoleSnapshot", _iam_cleanup.inventory_read(operation))
+    except (BotoCoreError, ClientError) as error:
+        warnings.append(f"{name}: unable to read role: {error}; the role was omitted.")
+        return None
+
+
 def _list_candidates(
-    args: argparse.Namespace, service: roles.IamRoleService
+    args: argparse.Namespace, service: roles.IamRoleService, warnings: list[str]
 ) -> list[roles.RoleSnapshot]:
     """Select listed roles while reading only what each scope needs.
 
@@ -1603,25 +1616,33 @@ def _list_candidates(
         return summaries
     if args.service:
         return [item for item in summaries if _service_role(item)]
-    if args.custom:
-        summaries = [item for item in summaries if not _service_role(item)]
-    with ThreadPoolExecutor(max_workers=_LIST_WORKERS) as executor:
-        tagged = list(
-            executor.map(lambda item: service.get_role_summary(item.name), summaries)
+    # Service-linked roles can never be hacksaws-owned: drop them before any read.
+    summaries = [item for item in summaries if not _service_role(item)]
+
+    def read_summary(item: roles.RoleSnapshot) -> roles.RoleSnapshot | None:
+        return _read_or_warn(
+            lambda: service.get_role_summary(item.name), item.name, warnings
         )
-    return [item for item in tagged if item.owned != args.custom]
+
+    with ThreadPoolExecutor(max_workers=_iam_cleanup.INVENTORY_WORKERS) as executor:
+        tagged = list(executor.map(read_summary, summaries))
+    return [item for item in tagged if item is not None and item.owned != args.custom]
 
 
 def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result:
     service = _service(context)
     managed_only = not (args.all or args.custom or args.service)
-    candidates = _list_candidates(args, service)
-    with ThreadPoolExecutor(max_workers=_LIST_WORKERS) as executor:
-        hydrated = list(
-            executor.map(lambda item: service.get_role(item.name), candidates)
-        )
-    selected: list[tuple[roles.RoleSnapshot, str, str]] = []
     warnings: list[str] = []
+    candidates = _list_candidates(args, service, warnings)
+
+    def hydrate(item: roles.RoleSnapshot) -> roles.RoleSnapshot | None:
+        return _read_or_warn(lambda: service.get_role(item.name), item.name, warnings)
+
+    with ThreadPoolExecutor(max_workers=_iam_cleanup.INVENTORY_WORKERS) as executor:
+        hydrated = [
+            item for item in executor.map(hydrate, candidates) if item is not None
+        ]
+    selected: list[tuple[roles.RoleSnapshot, str, str]] = []
     if args.probe:
         warnings.append(
             "Probe performs live sts:AssumeRole calls; attempts may be recorded "
@@ -1704,6 +1725,12 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
     if legend:
         lines.append("Legend: " + "; ".join(legend))
     lines.extend(f"Warning: {warning}" for warning in warnings)
+    if not rows:
+        lines.append(
+            "No hacksaws-managed roles matched."
+            if managed_only
+            else "No roles matched."
+        )
     if managed_only:
         lines.append(MANAGED_HINT.format(noun="roles"))
     data = {

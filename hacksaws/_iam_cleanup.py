@@ -36,7 +36,7 @@ _RECOVERY_SERVICE = "iam-cleanup"
 _HANDLER = "aws-operation"
 _LNT_ATTEMPTS = 3
 _INVENTORY_ATTEMPTS = 4
-_INVENTORY_WORKERS = 4
+INVENTORY_WORKERS = 4
 _TRANSIENT_CODES = frozenset(
     {
         "ConcurrentModification",
@@ -419,6 +419,30 @@ def _step_id(prefix: str, index: int) -> str:
     return f"{prefix}-{index:04d}"
 
 
+def inventory_read(
+    operation: Callable[[], Any],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[float, float], float] = random.uniform,
+) -> Any:
+    """Retry only transient inventory reads with exponential full jitter."""
+    for attempt in range(_INVENTORY_ATTEMPTS):
+        try:
+            return operation()
+        except (BotoCoreError, ClientError) as error:
+            transient = (
+                isinstance(error, ClientError)
+                and _error_code(error) in _TRANSIENT_CODES
+            ) or (
+                isinstance(error, BotoCoreError)
+                and type(error).__name__ in _TRANSIENT_BOTO_ERRORS
+            )
+            if not transient or attempt + 1 == _INVENTORY_ATTEMPTS:
+                raise
+            sleep(jitter(0.0, 0.1 * (2**attempt)))
+    raise AssertionError("inventory retry loop did not execute")  # pragma: no cover
+
+
 class CleanupService:
     """Inventory, plan, and durably execute remote IAM cleanup."""
 
@@ -474,22 +498,7 @@ class CleanupService:
 
     def _inventory_read(self, operation: Callable[[], Any]) -> Any:
         """Retry only transient inventory reads with exponential full jitter."""
-        for attempt in range(_INVENTORY_ATTEMPTS):
-            try:
-                return operation()
-            except (BotoCoreError, ClientError) as error:
-                transient = (
-                    isinstance(error, ClientError)
-                    and _error_code(error) in _TRANSIENT_CODES
-                ) or (
-                    isinstance(error, BotoCoreError)
-                    and type(error).__name__ in _TRANSIENT_BOTO_ERRORS
-                )
-                if not transient or attempt + 1 == _INVENTORY_ATTEMPTS:
-                    raise
-                ceiling = 0.1 * (2**attempt)
-                self._sleep(self._jitter(0.0, ceiling))
-        raise AssertionError("inventory retry loop did not execute")  # pragma: no cover
+        return inventory_read(operation, sleep=self._sleep, jitter=self._jitter)
 
     @staticmethod
     def _summary_matches(name: str, arn: str, patterns: tuple[str, ...]) -> bool:
@@ -660,6 +669,8 @@ class CleanupService:
             item
             for item in sorted(role_summaries, key=lambda item: item.arn.casefold())
             if self._summary_matches(item.name, item.arn, query.patterns)
+            # Service-linked roles can never be hacksaws-owned.
+            and not (owned_view and item.path.startswith("/aws-service-role/"))
         )
         policies_to_validate = tuple(
             item
@@ -759,7 +770,7 @@ class CleanupService:
 
         # Botocore clients are shared only for concurrent read operations. The
         # workers never mutate client/session configuration or service state.
-        with ThreadPoolExecutor(max_workers=_INVENTORY_WORKERS) as executor:
+        with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as executor:
             validated = tuple(executor.map(validate, candidates))
         items = tuple(item for item, _warning in validated if item is not None)
         warnings = [warning for _item, warning in validated if warning is not None]
@@ -850,7 +861,7 @@ class CleanupService:
                         "the candidate was omitted."
                     )
 
-            with ThreadPoolExecutor(max_workers=_INVENTORY_WORKERS) as executor:
+            with ThreadPoolExecutor(max_workers=INVENTORY_WORKERS) as executor:
                 detailed = tuple(executor.map(hydrate, selected))
             selected = tuple(item for item, _warning in detailed if item is not None)
             warnings.extend(

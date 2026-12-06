@@ -131,6 +131,7 @@ def service() -> Mock:
     value.resolve.return_value = ResolutionResult("AgentRead", (item,))
     value.get_policy.return_value = item
     value.policy_dependencies.return_value = PolicyDependencies()
+    value.with_tags.side_effect = lambda item: item
     value.list_policies.return_value = (
         item,
         record(aws=True, owned=False),
@@ -323,7 +324,9 @@ def test_list_uses_scope_patterns_and_dynamic_legend(
     assert "AWS-managed" in result.message
     assert "Hacksaws-owned" in result.message
     assert result.data["view"] == "wide"
-    fake.list_policies.assert_called_once_with(scope=PolicyScope.ALL, include_tags=True)
+    fake.list_policies.assert_called_once_with(
+        scope=PolicyScope.ALL, include_tags=False
+    )
 
 
 def _listing_records() -> tuple[ManagedPolicyRecord, ...]:
@@ -388,7 +391,7 @@ def test_list_defaults_to_owned_policies_with_scope_flags(
     result = cli.dispatch(parser().parse_args(["list", *flags]), context())
 
     assert result is not None
-    fake.list_policies.assert_called_once_with(scope=scope, include_tags=True)
+    fake.list_policies.assert_called_once_with(scope=scope, include_tags=False)
     assert [item["name"] for item in result.data["policies"]] == expected
     assert result.data["managedOnly"] is managed_only
     assert result.data["scope"] == scope.value
@@ -1975,3 +1978,52 @@ def test_policy_adapter_fail_closed_helper_branches(
         cli._loaded_update(
             argparse.Namespace(from_stored=None, policy_or_file=None, file=None)
         )
+
+
+def test_list_pattern_restricts_tag_reads_and_skips_aws_managed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = _listing_records()
+    fake = service()
+    fake.list_policies.side_effect = lambda **kwargs: (
+        listed[4:] if kwargs["scope"] is PolicyScope.AWS else listed
+    )
+    monkeypatch.setattr(cli, "_service", lambda _: fake)
+
+    result = cli.dispatch(parser().parse_args(["list", "Legacy*", "--all"]), context())
+
+    assert result is not None
+    assert [item["name"] for item in result.data["policies"]] == ["LegacyRead"]
+    assert [call.args[0].name for call in fake.with_tags.call_args_list] == [
+        "LegacyRead"
+    ]
+    fake.with_tags.reset_mock()
+
+    aws = cli.dispatch(parser().parse_args(["list", "--aws"]), context())
+    assert aws is not None
+    assert [i["name"] for i in aws.data["policies"]] == ["ReadOnlyAccess"]
+    fake.with_tags.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("flags", "line"),
+    [
+        ([], "No hacksaws-managed policies matched."),
+        (["--all"], "No policies matched."),
+    ],
+)
+def test_list_empty_result_prints_explicit_line(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], line: str
+) -> None:
+    fake = service()
+    monkeypatch.setattr(cli, "_service", lambda _: fake)
+
+    result = cli.dispatch(parser().parse_args(["list", "Nope*", *flags]), context())
+
+    assert result is not None
+    assert result.data["policies"] == []
+    lines = result.message.splitlines()
+    assert line in lines
+    if not flags:
+        assert lines[lines.index(line) + 1 :] == cli.MANAGED_POLICY_HINT.splitlines()
+    fake.with_tags.assert_not_called()

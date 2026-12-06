@@ -479,7 +479,7 @@ def listing_roles() -> tuple[roles.RoleSnapshot, ...]:
 @pytest.mark.parametrize(
     ("flags", "expected", "summaries", "managed_only"),
     [
-        ([], ["Agent", "Locked", "Adopted"], 6, True),
+        ([], ["Agent", "Locked", "Adopted"], 5, True),
         (["--custom"], ["Unsafe", "Plain"], 5, False),
         (
             ["--all"],
@@ -562,6 +562,7 @@ def test_list_patterns_filter_before_any_per_role_read(
     assert empty is not None and empty.data["roles"] == []
     assert empty.message.splitlines() == [
         "NAME  PATH  FLAGS",
+        "No hacksaws-managed roles matched.",
         "Showing hacksaws-managed roles. Use --all to include everything.",
     ]
 
@@ -1691,3 +1692,31 @@ def test_dry_run_editor_does_not_create_policy_backup(
 
     assert cli._edit_document(POLICY, "Agent-trust", write_backup=False) == POLICY
     assert not (tmp_path / "state" / "backups").exists()
+
+
+def test_list_widened_empty_view_and_per_role_failure_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FlakyService(ListingService):
+        def get_role_summary(self, name: str) -> roles.RoleSnapshot:
+            if name == "Locked":
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetRole"
+                )
+            return super().get_role_summary(name)
+
+    service = FlakyService(*listing_roles())
+    monkeypatch.setattr(cli, "_service", lambda _context: service)
+
+    result = cli.dispatch(parse(["list"]), context())
+
+    assert result is not None
+    assert [item["name"] for item in result.data["roles"]] == ["Agent", "Adopted"]
+    assert len(result.data["warnings"]) == 1
+    assert result.data["warnings"][0].startswith("Locked: unable to read role")
+    assert "Warning: Locked: unable to read role" in result.message
+
+    empty = cli.dispatch(parse(["list", "Nope*", "--all"]), context())
+    assert empty is not None
+    assert "No roles matched." in empty.message.splitlines()
+    assert "hacksaws-managed" not in empty.message
