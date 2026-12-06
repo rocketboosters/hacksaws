@@ -71,11 +71,12 @@ Before diffing or comparing, documents are normalized the way IAM evaluates
 them: keys are sorted; `Action`, `NotAction`, `Resource`, and `NotResource`
 become sorted, de-duplicated lists, with the action service prefix lowercased
 (`S3:GetObject` equals `s3:GetObject`); mapping `Principal`/`NotPrincipal`
-values become sorted, de-duplicated lists. Statement order and `Condition`
-values are kept exactly as written, and YAML comments are irrelevant. A file
-that differs only cosmetically from the live default version is a `NO CHANGE`
-plan noting that cosmetic differences were ignored, and nothing is published.
-When a real change is published, the document is sent as written.
+values become sorted, de-duplicated lists; a single `Statement` object is a
+one-statement list. Statement order and `Condition` values are kept exactly as
+written, and YAML comments are irrelevant. A file that differs only cosmetically
+from the live default version is a `NO CHANGE` plan noting that cosmetic
+differences were ignored, and nothing is published. When a real change is
+published, the document is sent as written.
 
 YAML input never converts unquoted dates: `Version: 2012-10-17` and Condition
 timestamps load as the exact strings written.

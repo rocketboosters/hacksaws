@@ -27,8 +27,10 @@ from urllib.parse import quote
 import yaml
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
+from rich.text import Text
 
 from hacksaws import _audit
+from hacksaws import _configs
 from hacksaws import _credential_source
 from hacksaws import _duration as duration_parser
 from hacksaws import _iam_cleanup
@@ -38,12 +40,14 @@ from hacksaws import _iam_policy_documents as documents
 from hacksaws import _iam_recovery as recovery
 from hacksaws import _iam_roles as roles
 from hacksaws import _mutation_view
+from hacksaws import _output
 from hacksaws import _resource_input
 from hacksaws import _state
 from hacksaws._configs import EXIT_CANCELLED
 from hacksaws._configs import EXIT_USAGE
 from hacksaws._configs import OperationalError
 from hacksaws._configs import Result
+from hacksaws._policy_diff import semantically_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -59,6 +63,7 @@ _POLICY_EXTENSIONS = {".json", ".yaml", ".yml", ".toml"}
 _ARN_PART_COUNT = 6
 _RECOVERY_SERVICE = "iam-role"
 _CREATE_ROLE_HANDLER = "create-role-with-receipt"
+_TRUST_DIGEST_FIELD = "trust document SHA-256"
 
 
 def _console_url(context: IamCommandContext, role_name: str) -> str:
@@ -1007,6 +1012,15 @@ def _preview(plan: roles.MutationPlan) -> str:
     return _mutation_view.change_text(_role_plan_view(plan))
 
 
+def _print_preview(plan: roles.MutationPlan) -> None:
+    """Show credentials and the review plan, with colored diffs, before a prompt."""
+    console = _output.console_for(_configs.output_options(), stream=sys.stdout)
+    header = _credential_source.confirmation_header()
+    if header:
+        console.print(Text(header), end="", soft_wrap=True)
+    console.print(_mutation_view.change_rich(_role_plan_view(plan)), soft_wrap=True)
+
+
 def _role_plan_view(plan: roles.MutationPlan) -> _mutation_view.ChangeView:
     """Adapt an executable role plan into the shared credential-free review view."""
     before = plan.before
@@ -1074,6 +1088,10 @@ def _role_plan_view(plan: roles.MutationPlan) -> _mutation_view.ChangeView:
         dependencies=dependencies,
         warnings=plan.warnings,
         confirmation=confirmation,
+        documents=tuple(
+            _mutation_view.document_change(item.label, item.before, item.after)
+            for item in plan.documents
+        ),
     )
 
 
@@ -1085,6 +1103,14 @@ def _state_changes(
         return ()
     before_values = _role_state_values(before)
     after_values = _role_state_values(after)
+    if (
+        before is not None
+        and after is not None
+        and semantically_equal(before.trust, after.trust)
+    ):
+        # Cosmetic trust rewrites are reported by the document diff instead.
+        before_values.pop(_TRUST_DIGEST_FIELD, None)
+        after_values.pop(_TRUST_DIGEST_FIELD, None)
     fields = tuple(dict.fromkeys((*before_values, *after_values)))
     return tuple(
         _mutation_view.FieldChange(
@@ -1108,7 +1134,7 @@ def _role_state_values(
         "description": state.description,
         "maximum session seconds": state.max_session_duration,
         "permissions boundary": state.permissions_boundary,
-        "trust document SHA-256": roles.document_hash(state.trust),
+        _TRUST_DIGEST_FIELD: roles.document_hash(state.trust),
         "tags": ", ".join(
             f"{key}=sha256:{_state.digest(tags[key].encode('utf-8'))}"
             for key in sorted(tags)
@@ -1160,7 +1186,7 @@ def _operation_changes(
             )
             changes.append(
                 _mutation_view.FieldChange(
-                    "trust document SHA-256", plan.expected.get("trust"), digest
+                    _TRUST_DIGEST_FIELD, plan.expected.get("trust"), digest
                 )
             )
         elif action == "tag_role":
@@ -1253,13 +1279,13 @@ def _confirm_plan(args: argparse.Namespace, plan: roles.MutationPlan) -> bool:
         else:
             _audit.note_confirmation("exact-yes", "unavailable")
         return False
+    _print_preview(plan)
     if plan.kind == "role-delete":
         role_name = plan.resources[0].rsplit("/", maxsplit=1)[-1]
         accepted = (
             _input(
-                _credential_source.confirmation_header()
-                + f"{_preview(plan)}\nType the role name {role_name!r} to confirm "
-                "the irreversible delete commit: "
+                f"Type the role name {role_name!r} to confirm the irreversible "
+                "delete commit: "
             ).strip()
             == role_name
         )
@@ -1267,13 +1293,7 @@ def _confirm_plan(args: argparse.Namespace, plan: roles.MutationPlan) -> bool:
             "resource-name", "accepted" if accepted else "declined"
         )
         return accepted
-    accepted = (
-        _input(
-            _credential_source.confirmation_header()
-            + f"{_preview(plan)}\nType 'yes' to apply this exact plan: "
-        ).strip()
-        == "yes"
-    )
+    accepted = _input("Type 'yes' to apply this exact plan: ").strip() == "yes"
     _audit.note_confirmation("exact-yes", "accepted" if accepted else "declined")
     return accepted
 
@@ -2878,11 +2898,14 @@ def dispatch(args: argparse.Namespace, context: IamCommandContext) -> Result | N
             "warnings": list(plan.warnings),
             "plan": _mutation_view.change_data(view),
         }
+        styled = _mutation_view.change_rich(view)
         return Result(
             "IAM_ROLE_DRY_RUN",
-            f"DRY RUN\n\n{_mutation_view.change_text(view)}\n\n"
-            "No AWS or local state changed.",
+            f"DRY RUN\n\n{styled.plain}\n\nNo AWS or local state changed.",
             data=data,
+            rich_message=Text.assemble(
+                ("DRY RUN\n\n", "bold"), styled, "\n\nNo AWS or local state changed."
+            ),
         )
     except _MutationCancelledError as error:
         result = Result(

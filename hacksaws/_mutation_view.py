@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from dataclasses import field
+from typing import TYPE_CHECKING
+from typing import Any
 from typing import Literal
 
+from rich.text import Text
+
 from hacksaws import _output
+from hacksaws._policy_diff import document_diff
+from hacksaws._policy_diff import render_diff
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 Scalar = str | int | bool | None
 Classification = Literal[
@@ -29,6 +39,54 @@ class FieldChange:
     field: str
     before: Scalar
     after: Scalar
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentDiff:
+    """One reviewed policy-document change rendered as a semantic YAML diff.
+
+    ``diff`` holds unified-diff lines between the IAM-semantic canonical YAML
+    forms (empty when the documents are semantically equal), and
+    ``cosmetic_differences_ignored`` records that the raw documents differed
+    only in ways IAM evaluates identically. Documents themselves are never
+    stored here; only the reviewable diff is.
+    """
+
+    document: str
+    diff: tuple[str, ...] = ()
+    cosmetic_differences_ignored: bool = False
+
+    @property
+    def changed(self) -> bool:
+        """Return whether the document changes semantically."""
+        return bool(self.diff)
+
+
+def document_change(
+    document: str,
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any] | None,
+    *,
+    before_label: str = "current",
+    after_label: str = "proposed",
+) -> DocumentDiff:
+    """Build a reviewable semantic diff between two policy documents.
+
+    ``None`` stands for an absent document and is labelled ``absent``.
+    """
+    lines = document_diff(
+        before,
+        after,
+        before_label=before_label if before is not None else "absent",
+        after_label=after_label if after is not None else "absent",
+    )
+    cosmetic = (
+        not lines
+        and before is not None
+        and after is not None
+        and _raw(before) != _raw(after)
+    )
+    return DocumentDiff(document, tuple(lines), cosmetic)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +129,7 @@ class ChangeView:
     dependencies: tuple[DependencyView, ...] = ()
     warnings: tuple[str, ...] = ()
     confirmation: str = "not required"
+    documents: tuple[DocumentDiff, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +169,15 @@ def change_data(view: ChangeView) -> dict[str, object]:
             {"field": item.field, "before": item.before, "after": item.after}
             for item in view.changes
         ],
+        "documents": [
+            {
+                "document": item.document,
+                "changed": item.changed,
+                "diff": list(item.diff),
+                "cosmeticDifferencesIgnored": item.cosmetic_differences_ignored,
+            }
+            for item in view.documents
+        ],
         "actions": [
             {
                 "service": item.service,
@@ -134,6 +202,18 @@ def change_data(view: ChangeView) -> dict[str, object]:
 
 def change_text(view: ChangeView) -> str:
     """Render the complete review contract as compact, self-educating text."""
+    return change_rich(view).plain
+
+
+def change_rich(view: ChangeView) -> Text:
+    """Render the review contract with colored document diffs for terminals."""
+    rendered = Text("\n".join(_identity_lines(view)))
+    rendered.append_text(_document_section(view))
+    rendered.append("\n" + "\n".join(_action_lines(view)))
+    return rendered
+
+
+def _identity_lines(view: ChangeView) -> list[str]:
     heading = f"{view.classification.upper()} — {view.operation} {view.resource_type}"
     lines = [heading, "", "Identity", f"  Name: {_safe(view.name)}"]
     for label, value in (
@@ -161,7 +241,24 @@ def change_text(view: ChangeView) -> str:
         )
     else:
         lines.append("  No field changes.")
-    lines.extend(("", "AWS actions"))
+    return lines
+
+
+def _document_section(view: ChangeView) -> Text:
+    rendered = Text()
+    if not view.documents:
+        return rendered
+    rendered.append("\n\nDocument changes")
+    for document in view.documents:
+        rendered.append(f"\n  {_document_label(document)}")
+        if document.diff:
+            rendered.append(":\n")
+            rendered.append_text(render_diff(document.diff, indent="    "))
+    return rendered
+
+
+def _action_lines(view: ChangeView) -> list[str]:
+    lines = ["", "AWS actions"]
     if view.actions:
         lines.extend(
             f"  {index}. {_safe(item.service)}:{_safe(item.action)} — "
@@ -181,7 +278,7 @@ def change_text(view: ChangeView) -> str:
         lines.extend(("", "Warnings"))
         lines.extend(f"  ! {_safe(item)}" for item in view.warnings)
     lines.extend(("", f"Confirmation: {_safe(view.confirmation)}"))
-    return "\n".join(lines)
+    return lines
 
 
 def result_data(view: MutationResultView) -> dict[str, object]:
@@ -220,6 +317,12 @@ def result_text(view: MutationResultView) -> str:
         lines.append(f"Applied: {applied}")
     elif view.classification == "no-change":
         lines.append("Applied: none; remote state already matched the requested state.")
+    if view.plan is not None:
+        lines.extend(
+            _document_label(item)
+            for item in view.plan.documents
+            if item.cosmetic_differences_ignored
+        )
     if view.warnings:
         lines.extend(f"Warning: {_safe(item)}" for item in view.warnings)
     return "\n".join(lines)
@@ -227,6 +330,20 @@ def result_text(view: MutationResultView) -> str:
 
 def _safe(value: object) -> str:
     return _output.safe_terminal_text(value)
+
+
+def _raw(document: Mapping[str, Any]) -> str:
+    return json.dumps(document, sort_keys=True, default=str)
+
+
+def _document_label(document: DocumentDiff) -> str:
+    name = _safe(document.document)
+    name = name[:1].upper() + name[1:]
+    if document.diff:
+        return f"{name} diff"
+    if document.cosmetic_differences_ignored:
+        return f"{name} diff: none (cosmetic differences ignored)"
+    return f"{name} diff: none (unchanged)"
 
 
 def _value(value: Scalar) -> str:

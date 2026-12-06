@@ -102,16 +102,19 @@ def semantic_document(document: Mapping[str, JsonValue]) -> dict[str, JsonValue]
     ``Resource``/``NotResource`` become sorted, de-duplicated lists, with the
     service prefix of actions lowercased; mapping ``Principal``/``NotPrincipal``
     values become sorted, de-duplicated lists (a ``"*"`` principal is kept);
-    statement order and ``Condition`` values are preserved as written.
+    a single ``Statement`` object becomes a one-element list; statement order
+    and ``Condition`` values are preserved as written.
     """
     result: dict[str, JsonValue] = {}
     for key in sorted(document):
         value = document[key]
         if key == "Statement":
+            # IAM treats a single statement object as a one-statement list.
+            statements = [value] if isinstance(value, Mapping) else value
             result[key] = (
-                [_statement(item) for item in value]
-                if isinstance(value, list)
-                else _statement(value)
+                [_statement(item) for item in statements]
+                if isinstance(statements, list)
+                else _statement(statements)
             )
         else:
             result[key] = _sorted_keys(value)

@@ -203,10 +203,11 @@ resume an already-journaled operation and therefore do not accept `--dry-run`.
 Mutation previews and results use one credential-free contract: exact resource
 identity and ownership, scalar before/after changes, ordered AWS actions,
 dependencies, warnings, confirmation, applied actions, resource IDs/ARNs,
-console links, and recovery journal IDs. Managed-policy plans also show a
-semantic diff of the policy document; other documents and tag values are
-represented only by non-reversible summaries, and command history never records
-documents.
+console links, and recovery journal IDs. Managed-policy plans and role trust,
+inline-policy, update, and create plans also show a semantic diff of each
+changed policy document, and cosmetic-only document rewrites are no-ops; tag
+values are represented only by non-reversible summaries, and command history
+never records documents.
 
 ## Leave No Trace cleanup
 

@@ -84,9 +84,46 @@ tags. A legacy safely-owned role can be upgraded by reviewing `adopt --dry-run`.
 Every mutation preview shows credential-free identity/ownership, exact scalar
 before→after changes, ordered AWS actions, dependencies, warnings, and required
 confirmation. Results report the applied actions, ARN/ID, console link, and
-recovery journal. Documents and tag values are represented only by
-non-reversible summaries. Ordinary mutations require exact `yes`; role deletion
-requires the exact role name. `--yes` is the explicit noninteractive form.
+recovery journal. Tag values are represented only by non-reversible summaries.
+Ordinary mutations require exact `yes`; role deletion requires the exact role
+name. `--yes` is the explicit noninteractive form.
+
+Plans that change a policy document — `trust set`/`edit` (and the trust
+`add`/`remove` forms built on them), `inline-policy put`/`edit`,
+`attach --inline`, `update --trust-policy`, and `create` — show a semantic
+unified diff of that document as canonical YAML under `Document changes`, with
+additions green and removals red when color is enabled. Existing documents are
+labelled `--- current`, new inline policies and new roles `--- absent`, and the
+requested document `+++ proposed`:
+
+```text
+Document changes
+  Trust policy diff:
+    --- current
+    +++ proposed
+    @@ -5,4 +5,10 @@
+       Principal:
+         AWS:
+         - arn:aws:iam::123456789012:user/scott
+    +- Action:
+    +  - sts:AssumeRole
+    +  Effect: Allow
+    +  Principal:
+    +    AWS:
+    +    - arn:aws:iam::123456789012:role/Other
+     Version: '2012-10-17'
+```
+
+Documents are compared with the same IAM-semantic normalization as managed
+policies (see [iam-policies.md](iam-policies.md)), including treating a single
+`Statement` object as a one-statement list. A trust or inline-policy document
+that differs only cosmetically from the live one is a `NO-CHANGE` plan noting
+`Trust policy diff: none (cosmetic differences ignored)` (or
+`Inline policy NAME diff: ...`), and no AWS mutation is made; in
+`update --trust-policy` the cosmetic trust rewrite is dropped while other field
+changes still apply. When a real change is applied, the document is sent as
+written. Drift checks and recovery journals keep hashing the exact raw
+documents.
 
 The complete role command families are:
 

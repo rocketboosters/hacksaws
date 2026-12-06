@@ -1124,7 +1124,7 @@ def test_editor_failure_help_cancellations_and_error_normalization(
 
 
 def test_all_mutations_fail_closed_and_preview_exact_plan(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     plan = roles.MutationPlan(
         "trust-set",
@@ -1145,7 +1145,9 @@ def test_all_mutations_fail_closed_and_preview_exact_plan(
     prompts: list[str] = []
     monkeypatch.setattr(cli, "_input", lambda prompt: prompts.append(prompt) or "no")
     assert not cli._confirm_plan(argparse.Namespace(yes=False), plan)
-    assert "trust-set" in prompts[0] and ROLE_ARN in prompts[0]
+    previewed = capsys.readouterr().out
+    assert "trust-set" in previewed and ROLE_ARN in previewed
+    assert prompts == ["Type 'yes' to apply this exact plan: "]
     monkeypatch.setattr(cli, "_input", lambda _prompt: "yes")
     assert cli._confirm_plan(argparse.Namespace(yes=False), plan)
     delete_plan = roles.plan_delete_role(

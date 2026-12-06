@@ -596,6 +596,13 @@ order, scalar-vs-list, duplicate or reordered actions/resources/principals, and
 action service-prefix case are ignored; a cosmetic-only edit is `NO CHANGE`.
 Command history never records documents or plan diffs.
 
+Role `trust set`/`edit`, `inline-policy put`/`edit`, `update --trust-policy`,
+and `create` plans show the same semantic diff under `Document changes`
+(`--- current` or `--- absent` / `+++ proposed`), returned as `plan.documents[]`
+(`document`, `changed`, `diff`, `cosmeticDifferencesIgnored`) in JSON. A
+cosmetic-only trust or inline-policy rewrite is `NO-CHANGE` and makes no AWS
+call. A single `Statement` object equals a one-statement list.
+
 `POLICY` accepts the adapter's account- and partition-safe ARN/name resolution.
 AWS-managed policies may be inspected, exported, validated, and checked, but
 cannot be created, updated, tagged, adopted, released, rolled back, or deleted.

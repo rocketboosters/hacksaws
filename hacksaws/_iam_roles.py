@@ -28,6 +28,8 @@ from urllib.parse import unquote
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
+from hacksaws._policy_diff import semantically_equal
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
@@ -231,6 +233,19 @@ class Operation:
 
 
 @dataclass(frozen=True)
+class DocumentChange:
+    """One reviewed policy-document transition carried for plan review only.
+
+    ``before``/``after`` are ``None`` when the document is absent. Review code
+    renders these as semantic diffs; they never feed concurrency digests.
+    """
+
+    label: str
+    before: Mapping[str, Any] | None
+    after: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
 class MutationPlan:
     """Immutable, previewable multi-resource mutation plan."""
 
@@ -241,6 +256,7 @@ class MutationPlan:
     warnings: tuple[str, ...] = ()
     before: RoleSnapshot | None = None
     after: RoleSpec | RoleSnapshot | None = None
+    documents: tuple[DocumentChange, ...] = ()
 
 
 @dataclass
@@ -393,7 +409,12 @@ def plan_create_role(spec: RoleSpec, *, client: str = "iam") -> MutationPlan:
         {"RoleName": planned.name},
     )
     return MutationPlan(
-        "role-create", (planned.name,), (operation,), before=None, after=planned
+        "role-create",
+        (planned.name,),
+        (operation,),
+        before=None,
+        after=planned,
+        documents=(DocumentChange("trust policy", None, planned.trust),),
     )
 
 
@@ -424,7 +445,12 @@ def plan_update_role(current: RoleSnapshot, desired: RoleSpec) -> MutationPlan:
                 },
             )
         )
+    trust_documents: tuple[DocumentChange, ...] = ()
     if document_hash(current.trust) != document_hash(desired.trust):
+        trust_documents = (
+            DocumentChange("trust policy", current.trust, desired.trust),
+        )
+    if not semantically_equal(current.trust, desired.trust):
         operations.append(
             Operation(
                 "iam",
@@ -488,6 +514,7 @@ def plan_update_role(current: RoleSnapshot, desired: RoleSpec) -> MutationPlan:
         expected={"role": role_snapshot_hash(current)},
         before=current,
         after=desired,
+        documents=trust_documents,
     )
 
 
@@ -703,11 +730,20 @@ def plan_set_trust(
     *,
     expected_hash: str | None = None,
 ) -> MutationPlan:
-    """Plan exact trust replacement with optimistic concurrency."""
+    """Plan exact trust replacement with optimistic concurrency.
+
+    A semantically equal document (IAM-equivalent after normalization) plans no
+    operation; the optimistic ``trust`` digest still hashes the raw document.
+    """
     validate_trust_document(desired)
     current_hash = document_hash(current)
     if expected_hash and expected_hash != current_hash:
         raise ConflictError("Trust policy changed since it was read.")
+    documents = (DocumentChange("trust policy", current, desired),)
+    if semantically_equal(current, desired):
+        return MutationPlan(
+            "trust-set", (role_name,), (), {"trust": current_hash}, documents=documents
+        )
     operation = Operation(
         "iam",
         "update_assume_role_policy",
@@ -716,7 +752,11 @@ def plan_set_trust(
         {"RoleName": role_name, "PolicyDocument": canonical_json(current)},
     )
     return MutationPlan(
-        "trust-set", (role_name,), (operation,), {"trust": current_hash}
+        "trust-set",
+        (role_name,),
+        (operation,),
+        {"trust": current_hash},
+        documents=documents,
     )
 
 
@@ -937,9 +977,23 @@ def plan_put_inline_policy(
     current: Mapping[str, Any] | None = None,
     expected_hash: str | None = None,
 ) -> MutationPlan:
-    """Plan no-history PutRolePolicy with optional optimistic concurrency."""
+    """Plan no-history PutRolePolicy with optional optimistic concurrency.
+
+    Replacing an existing document with a semantically equal one plans no
+    operation; the optimistic ``inline`` digest still hashes the raw document.
+    """
     if expected_hash and (current is None or document_hash(current) != expected_hash):
         raise ConflictError("Inline policy changed since it was read.")
+    expected = {"inline": document_hash(current) if current is not None else "absent"}
+    documents = (DocumentChange(f"inline policy {policy_name}", current, document),)
+    if current is not None and semantically_equal(current, document):
+        return MutationPlan(
+            "inline-policy-put",
+            (role_name, policy_name),
+            (),
+            expected,
+            documents=documents,
+        )
     compensation = (
         (
             "put_role_policy",
@@ -963,9 +1017,12 @@ def plan_put_inline_policy(
         compensation[0],
         compensation[1],
     )
-    expected = {"inline": document_hash(current) if current is not None else "absent"}
     return MutationPlan(
-        "inline-policy-put", (role_name, policy_name), (operation,), expected
+        "inline-policy-put",
+        (role_name, policy_name),
+        (operation,),
+        expected,
+        documents=documents,
     )
 
 

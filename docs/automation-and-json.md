@@ -68,6 +68,16 @@ for delete or ownership-only plans. A `noop` plan with
 `cosmeticDifferencesIgnored: true` means the input differed only in ways IAM
 ignores. See [iam-policies.md](iam-policies.md).
 
+Role mutation plans (`plan` in role results and `--dry-run` envelopes) carry
+`plan.documents`, a list with one entry per reviewed policy document: `document`
+(for example `trust policy` or `inline policy Read`), `changed`, `diff`, and
+`cosmeticDifferencesIgnored`. `diff` has the same plain unified-diff line shape
+as managed policies, labelled `--- current` or `--- absent` and `+++ proposed`.
+The list is empty for plans that change no document. A `no-change`
+classification with `cosmeticDifferencesIgnored: true` means the trust or inline
+document differed only in ways IAM ignores and nothing was sent to AWS. See
+[iam-roles-and-trust.md](iam-roles-and-trust.md).
+
 Dry runs on normal remote mutations perform remote reads and validation but
 create no journal and make no AWS or local mutation. They can therefore fail
 when credentials, account assertions, references, validation, or dependencies

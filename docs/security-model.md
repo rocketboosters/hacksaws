@@ -40,10 +40,12 @@ recovery checks, detects drift before mutation, and refuses destructive action
 when ownership cannot be proven.
 
 Managed-policy plans (create, update, edit, rollback, and `create --replace`)
-show a semantic diff of the policy document so the reviewer approves the exact
-permission change, in both the human plan and the JSON/`--dry-run` envelope.
-Policy documents describe permissions rather than secrets, but treat plan output
-with the same care as the policy file itself. Tag values remain non-reversible
+and role plans that change a trust or inline policy document (`trust set`/
+`edit`, `inline-policy put`/`edit`, `update --trust-policy`, `create`) show a
+semantic diff of the document so the reviewer approves the exact permission or
+trust change, in both the human plan and the JSON/`--dry-run` envelope. Policy
+documents describe permissions rather than secrets, but treat plan output with
+the same care as the policy file itself. Tag values remain non-reversible
 summaries, plan diffs are never written to command history, and recovery
 journals keep only the credential-free state needed to resume or compensate.
 

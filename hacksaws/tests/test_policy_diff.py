@@ -125,7 +125,30 @@ def test_statement_order_is_preserved_and_single_statement_supported() -> None:
         {"Statement": [second, first]}, {"Statement": [first, second]}
     )
     single = diff.semantic_document({"Statement": {"Action": "S3:Get", "Effect": "A"}})
-    assert single["Statement"] == {"Action": ["s3:Get"], "Effect": "A"}
+    assert single["Statement"] == [{"Action": ["s3:Get"], "Effect": "A"}]
+    scalar = diff.semantic_document({"Statement": "not-a-statement"})
+    assert scalar["Statement"] == "not-a-statement"
+
+
+def test_single_statement_object_equals_one_element_statement_list() -> None:
+    statement_object: dict[str, JsonValue] = {
+        "Effect": "Allow",
+        "Action": "sts:AssumeRole",
+        "Principal": {"AWS": "arn:aws:iam::123456789012:root"},
+    }
+    as_object: dict[str, JsonValue] = {
+        "Version": "2012-10-17",
+        "Statement": statement_object,
+    }
+    as_list: dict[str, JsonValue] = {
+        "Version": "2012-10-17",
+        "Statement": [dict(statement_object)],
+    }
+    assert diff.semantically_equal(as_object, as_list)
+    assert (
+        diff.document_diff(as_object, as_list, before_label="a", after_label="b") == []
+    )
+    assert diff.canonical_yaml(as_object) == diff.canonical_yaml(as_list)
 
 
 def test_semantic_equality_ignores_cosmetic_rewrites_only() -> None:

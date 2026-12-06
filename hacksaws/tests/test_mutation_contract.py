@@ -190,14 +190,18 @@ def test_shared_mutation_contract_escapes_terminal_controls() -> None:
     assert "None." in _mutation_view.change_text(empty)
 
 
-def test_role_plan_adapter_hashes_documents_and_never_renders_them() -> None:
+def test_role_plan_adapter_shows_semantic_diff_but_no_raw_parameters() -> None:
     current = roles.RoleSnapshot(
         "Agent",
         "arn:aws:iam::123456789012:role/Agent",
         "/",
         {"Version": "2012-10-17", "Statement": []},
         description="old",
-        tags={roles.MANAGED_TAG: "true", roles.OWNER_TAG: "scott"},
+        tags={
+            roles.MANAGED_TAG: "true",
+            roles.OWNER_TAG: "scott",
+            "Secret": "TAG-VALUE-MUST-NOT-LEAK",
+        },
         attached_policies=("arn:aws:iam::123456789012:policy/ReadOnly",),
     )
     desired = roles.RoleSpec(
@@ -205,16 +209,120 @@ def test_role_plan_adapter_hashes_documents_and_never_renders_them() -> None:
         {"Version": "2012-10-17", "Statement": [{"Effect": "Deny"}]},
         path="/",
         description="new",
+        tags={"Secret": "TAG-VALUE-MUST-NOT-LEAK"},
         owner="scott",
     )
-    view = _iam_role_cli._role_plan_view(roles.plan_update_role(current, desired))
+    plan = roles.plan_update_role(current, desired)
+    view = _iam_role_cli._role_plan_view(plan)
     data = _mutation_view.change_data(view)
     rendered = _mutation_view.change_text(view)
+    encoded = json.dumps(data)
     assert view.account_id == "123456789012"
     assert any(change.field == "trust document SHA-256" for change in view.changes)
-    assert "Statement" not in rendered
-    assert "PolicyDocument" not in str(data)
     assert view.dependencies[0].resource.endswith("ReadOnly")
+    # The reviewed trust change is a semantic YAML diff, never raw API input.
+    assert data["documents"] == [
+        {
+            "document": "trust policy",
+            "changed": True,
+            "diff": [
+                "--- current",
+                "+++ proposed",
+                "@@ -1,2 +1,3 @@",
+                "-Statement: []",
+                "+Statement:",
+                "+- Effect: Deny",
+                " Version: '2012-10-17'",
+            ],
+            "cosmeticDifferencesIgnored": False,
+        }
+    ]
+    assert "Trust policy diff:\n    --- current\n    +++ proposed" in rendered
+    assert "    +- Effect: Deny" in rendered
+    # Statement text appears only inside the indented diff lines.
+    assert all(
+        line.startswith("    ") for line in rendered.splitlines() if "Statement" in line
+    )
+    for raw in (
+        "PolicyDocument",
+        "AssumeRolePolicyDocument",
+        "RoleName",
+        '{"Version"',
+        "TAG-VALUE-MUST-NOT-LEAK",
+        "SecretAccessKey",
+        "SessionToken",
+    ):
+        assert raw not in rendered
+        assert raw not in encoded
+    assert "Credentials" not in encoded
+
+
+def test_role_plan_view_reports_cosmetic_trust_rewrite_as_no_change() -> None:
+    trust = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": {"AWS": "arn:aws:iam::123456789012:root"},
+                "Action": "sts:AssumeRole",
+            }
+        ],
+    }
+    cosmetic = {
+        "Statement": {
+            "Action": ["STS:AssumeRole", "sts:AssumeRole"],
+            "Principal": {"AWS": ["arn:aws:iam::123456789012:root"]},
+            "Effect": "Allow",
+        },
+        "Version": "2012-10-17",
+    }
+    current = roles.RoleSnapshot(
+        "Agent",
+        ROLE_ARN,
+        "/",
+        trust,
+        tags={
+            roles.MANAGED_TAG: "true",
+            roles.OWNER_TAG: "scott",
+            roles.ORIGIN_TAG: "created",
+        },
+    )
+    desired = roles.RoleSpec("Agent", cosmetic, path="/", owner="scott")
+    plan = roles.plan_update_role(current, desired)
+    assert plan.operations == ()
+    assert plan.expected == {"role": roles.role_snapshot_hash(current)}
+    view = _iam_role_cli._role_plan_view(plan)
+    assert view.classification == "no-change"
+    assert all(change.field != "trust document SHA-256" for change in view.changes)
+    assert view.documents == (
+        _mutation_view.DocumentDiff(
+            "trust policy", (), cosmetic_differences_ignored=True
+        ),
+    )
+    rendered = _mutation_view.change_text(view)
+    assert "trust document SHA-256" not in rendered
+    assert "Trust policy diff: none (cosmetic differences ignored)" in rendered
+    result = _mutation_view.MutationResultView(
+        "no-change", "IAM role", "Agent", plan=view
+    )
+    assert "Trust policy diff: none (cosmetic differences ignored)" in (
+        _mutation_view.result_text(result)
+    )
+    unchanged = _mutation_view.document_change("inline policy Read", trust, trust)
+    assert unchanged.changed is False
+    assert unchanged.cosmetic_differences_ignored is False
+    shown = _mutation_view.change_text(
+        _mutation_view.ChangeView(
+            "inline-policy-put",
+            "IAM role",
+            "Agent",
+            "no-change",
+            documents=(unchanged,),
+        )
+    )
+    assert "Inline policy Read diff: none (unchanged)" in shown
+    created = _mutation_view.document_change("inline policy New", None, trust)
+    assert created.diff[:2] == ("--- absent", "+++ proposed")
 
 
 def test_role_delete_view_lists_dependencies_and_name_confirmation() -> None:
