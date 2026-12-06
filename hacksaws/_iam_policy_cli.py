@@ -2280,6 +2280,9 @@ def _confirmation_unavailable() -> bool:
     )
 
 
+_COSMETIC_NOTE = "Document: semantically unchanged (cosmetic differences ignored)."
+
+
 def _policy_success_text(
     plan_data: Mapping[str, object],
     policy: ManagedPolicyRecord,
@@ -2314,6 +2317,8 @@ def _policy_success_text(
     if tag_count:
         applied.append(f"{tag_count} tag delta(s)")
     lines.append("Applied: " + (", ".join(applied) if applied else "none"))
+    if action == "noop" and document.get("cosmeticDifferencesIgnored"):
+        lines.append(_COSMETIC_NOTE)
     lines.extend(
         (
             f"ARN: {policy.arn.value}",
@@ -2627,11 +2632,15 @@ def _create(
             or (args.description or loaded.metadata.description) == target.description
         )
         if same_document and same_tags and same_attributes:
+            cosmetic = policy_digest(
+                cast("Mapping[str, JsonValue]", target.document)
+            ) != policy_digest(loaded.document)
             return _configs.Result(
                 "IAM_POLICY_NO_CHANGE",
                 f"NO CHANGE — Policy {policy_name!r} already matches "
-                f"{target.arn.value}.",
+                f"{target.arn.value}." + (f"\n{_COSMETIC_NOTE}" if cosmetic else ""),
                 data={
+                    "cosmeticDifferencesIgnored": cosmetic,
                     "classification": "no-change",
                     "action": "no-op",
                     "arn": target.arn.value,

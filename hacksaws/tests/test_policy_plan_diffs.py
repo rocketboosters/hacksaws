@@ -139,6 +139,9 @@ def test_cosmetic_only_update_is_noop_with_note_and_no_publish(
     assert applied.code == "IAM_POLICY_NO_CHANGE"
     assert "CreatePolicyVersion" not in iam.calls
     assert iam.default == "v1"
+    assert "Document: semantically unchanged (cosmetic differences ignored)." in (
+        applied.message
+    )
 
 
 def test_rollback_diffs_current_default_against_target_version(
@@ -188,6 +191,19 @@ def test_create_replace_and_semantic_create_noop(
         ["create", str(write(tmp_path / "AgentRead.json", COSMETIC))],
     )
     assert same.code == "IAM_POLICY_NO_CHANGE"
+    assert cast("Any", same.data)["cosmeticDifferencesIgnored"] is True
+    assert "Document: semantically unchanged (cosmetic differences ignored)." in (
+        same.message
+    )
+
+    identical = dispatch(
+        service,
+        monkeypatch,
+        ["create", str(write(tmp_path / "AgentRead.json", POLICY))],
+    )
+    assert identical.code == "IAM_POLICY_NO_CHANGE"
+    assert cast("Any", identical.data)["cosmeticDifferencesIgnored"] is False
+    assert "cosmetic" not in identical.message
 
     replaced = dispatch(
         service,

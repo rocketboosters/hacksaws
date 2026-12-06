@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import TYPE_CHECKING
+from typing import Any
 
 from hacksaws import _policies
 from hacksaws import _policy_diff as diff
@@ -244,6 +246,28 @@ def test_render_diff_colors_lines_and_strips_terminal_controls() -> None:
     assert styles == ["bold", "bold", "cyan", "red", "green"]
     assert diff.diff_line_style(" context") == ""
     assert diff.render_diff([]).plain == ""
+
+
+def test_render_diff_escapes_hidden_characters_visibly() -> None:
+    before: dict[str, Any] = {
+        "Statement": [{"Effect": "Deny", "Resource": "arn:aws:s3:::prod"}]
+    }
+    for hidden in ("\u200b", "\u202e"):
+        after: dict[str, Any] = {
+            "Statement": [{"Effect": "Deny", "Resource": f"arn:aws:s3:::prod{hidden}"}]
+        }
+        lines = diff.document_diff(before, after, before_label="a", after_label="b")
+        rendered = diff.render_diff(lines).plain
+        escape = f"\\u{ord(hidden):04x}"
+        assert escape in rendered
+        changed = [x for x in rendered.splitlines() if "arn:aws:s3:::prod" in x]
+        assert len(changed) == 2
+        assert changed[0][1:] != changed[1][1:]
+        assert all(
+            unicodedata.category(char) not in {"Cc", "Cf"}
+            for char in rendered.replace("\n", "")
+        )
+    assert "é" in diff.render_diff(["+café"]).plain
 
 
 def test_yaml_loader_keeps_unquoted_dates_as_exact_strings(tmp_path: Path) -> None:

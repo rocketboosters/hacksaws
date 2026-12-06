@@ -75,8 +75,16 @@ def console_for(options: OutputOptions, *, stream: object) -> Console:
     )
 
 
-def safe_terminal_text(value: object) -> str:
-    """Return printable single-line text with terminal controls removed."""
+_BMP_MAX = 0xFFFF
+
+
+def safe_terminal_text(value: object, *, escape_invisible: bool = False) -> str:
+    r"""Return printable single-line text with terminal controls removed.
+
+    With ``escape_invisible`` control and format characters are replaced by
+    visible ``\uXXXX`` escapes instead of being dropped, so text that differs
+    only by hidden characters stays distinguishable.
+    """
     decoded = Text.from_ansi(_TERMINAL_STRING_CONTROL.sub("", str(value))).plain
     safe = []
     for character in decoded:
@@ -84,6 +92,9 @@ def safe_terminal_text(value: object) -> str:
             safe.append(" ")
         elif unicodedata.category(character) not in {"Cc", "Cf", "Cs"}:
             safe.append(character)
+        elif escape_invisible:
+            code = ord(character)
+            safe.append(f"\\u{code:04x}" if code <= _BMP_MAX else f"\\U{code:08x}")
     return "".join(safe)
 
 

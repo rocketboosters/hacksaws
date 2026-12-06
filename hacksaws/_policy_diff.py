@@ -198,12 +198,17 @@ def diff_line_style(line: str) -> str:
 
 
 def render_diff(lines: Iterable[str], *, indent: str = "") -> Text:
-    """Render diff lines as terminal-safe Rich text with +/- coloring."""
+    r"""Render diff lines as terminal-safe Rich text with +/- coloring.
+
+    Hidden control/format characters are shown as ``\uXXXX`` escapes so lines
+    that differ only by an invisible character remain visibly different.
+    """
     rendered = Text()
     for index, line in enumerate(lines):
         if index:
             rendered.append("\n")
         rendered.append(
-            indent + _output.safe_terminal_text(line), style=diff_line_style(line)
+            indent + _output.safe_terminal_text(line, escape_invisible=True),
+            style=diff_line_style(line),
         )
     return rendered
