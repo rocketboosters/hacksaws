@@ -180,7 +180,11 @@ _FOLDER_LAYERS = (
 def test_config_and_credentials_file_precedence_matrix(
     winner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Folder flags > target folder > per-file environment > ~/.aws defaults."""
+    """Folder flags > target folder > per-file environment > ~/.aws defaults.
+
+    Folder flags never mix with a saved target (that would pair the target's
+    profile with another folder), so their rows resolve without the target.
+    """
     rank = _FOLDER_LAYERS.index(winner)
     home = Path.home()
     target: dict[str, str] = {}
@@ -200,7 +204,7 @@ def test_config_and_credentials_file_precedence_matrix(
     args = _args(
         directory=str(tmp_path / "flag-dir") if rank == 0 else None,
         location="west" if rank == 1 else None,
-        target="+Ops",
+        target=None if rank <= 1 else "+Ops",
     )
     source = _credential_source.resolve(args, environ=environ, config=config)
     expected_config, expected_credentials, config_label, credentials_label = {

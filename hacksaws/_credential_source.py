@@ -8,10 +8,15 @@ precedence, mirroring ``boto3.Session``::
 
 * profile: ``--profile`` > target ``source_profile`` > ``AWS_PROFILE`` >
   ``AWS_DEFAULT_PROFILE`` > none (the default provider chain).
-* config file: ``--directory``/``--location`` > target source folder >
-  ``AWS_CONFIG_FILE`` > ``~/.aws/config``.
-* credentials file: ``--directory``/``--location`` > target source folder >
-  ``AWS_SHARED_CREDENTIALS_FILE`` > ``~/.aws/credentials``.
+* config file: ``--directory``/``--location`` > target ``source_config_file``
+  or source folder > ``AWS_CONFIG_FILE`` > ``~/.aws/config``.
+* credentials file: ``--directory``/``--location`` > target
+  ``source_credentials_file`` or source folder > ``AWS_SHARED_CREDENTIALS_FILE``
+  > ``~/.aws/credentials``.
+
+A saved target is a complete credential source: read commands reject a target
+combined with ``--location`` or ``--directory`` instead of mixing the target's
+profile with another folder (:class:`SelectorConflictError`).
 
 Blank ``AWS_*`` values count as unset and ``~`` is expanded. The config and
 credentials files are tracked separately, so they may live in different
@@ -52,10 +57,15 @@ from typing import Literal
 from typing import cast
 
 import boto3
+from botocore.exceptions import ConfigParseError
+from botocore.exceptions import InvalidConfigError
+from botocore.exceptions import ProfileNotFound
 
 from hacksaws import _aws_env
 from hacksaws import _output
 from hacksaws import _state
+from hacksaws._configs import EXIT_USAGE
+from hacksaws._configs import OperationalError
 
 if TYPE_CHECKING:
     import argparse
@@ -284,6 +294,11 @@ def _source_text(source: str, target: str | None) -> str:
     return _SOURCE_TEXT.get(source, f"(from {source})")
 
 
+def source_label(source: CredentialSource) -> str:
+    """Return the parenthesized origin of ``source``'s profile, for messages."""
+    return _source_text(source.profile_source, source.target)
+
+
 def display_path(path: Path) -> str:
     """Abbreviate the home directory as ``~`` for human output."""
     home = Path.home()
@@ -292,6 +307,18 @@ def display_path(path: Path) -> str:
     except ValueError:
         return str(path)
     return str(Path("~") / relative)
+
+
+class SelectorConflictError(OperationalError):
+    """A saved target was combined with folder flags that would override it."""
+
+    def __init__(self, options: list[str]) -> None:
+        super().__init__(
+            "--target supplies its own credential source and cannot be combined "
+            f"with {', '.join(options)}."
+        )
+        self.code = "ARGUMENT_ERROR"
+        self.exit_code = EXIT_USAGE
 
 
 def normalize_profile(value: object) -> str | None:
@@ -313,23 +340,32 @@ def _expand(value: str | os.PathLike[str]) -> Path:
     return Path(value).expanduser().absolute()
 
 
-def for_directory(
+def for_directory(  # noqa: PLR0913 - keyword-only endpoint overrides
     profile: str | None,
     directory: Path,
     *,
     profile_source: ProfileSource = "--profile",
     directory_source: FileSource = "--directory",
     target: str | None = None,
+    config_file: str | os.PathLike[str] | None = None,
+    credentials_file: str | os.PathLike[str] | None = None,
 ) -> CredentialSource:
-    """Describe an already-chosen AWS folder and profile (used by login paths)."""
+    """Describe an already-chosen AWS folder and profile (used by login paths).
+
+    ``config_file`` and ``credentials_file`` replace the folder's standard
+    ``config`` and ``credentials`` files, for example from a saved target that
+    recorded a split layout.
+    """
     folder = _expand(directory)
     selected = normalize_profile(profile)
     return CredentialSource(
         profile=selected,
         profile_source=profile_source if selected is not None else "none",
-        config_file=folder / "config",
+        config_file=_expand(config_file) if config_file else folder / "config",
         config_file_source=directory_source,
-        credentials_file=folder / "credentials",
+        credentials_file=(
+            _expand(credentials_file) if credentials_file else folder / "credentials"
+        ),
         credentials_file_source=directory_source,
         target=target,
     )
@@ -345,13 +381,26 @@ def resolve(
 
     ``args`` may carry ``profile``, ``location``, ``directory``, and ``target``
     attributes; absent or ``None`` attributes are unset. A saved target is loaded
-    from Hacksaws configuration (or ``config`` when supplied).
+    from Hacksaws configuration (or ``config`` when supplied) and supplies its
+    own folder, so combining it with ``location`` or ``directory`` raises
+    :class:`SelectorConflictError`. A target that recorded ``source_config_file`` or
+    ``source_credentials_file`` (a split layout) uses those exact files.
     """
     values = os.environ if environ is None else environ
     target_reference = cast("str | None", getattr(args, "target", None))
     target_name: str | None = None
     target: dict[str, Any] = {}
     if target_reference:
+        conflicts = [
+            option
+            for option, attribute in (
+                ("--location", "location"),
+                ("--directory", "directory"),
+            )
+            if getattr(args, attribute, None)
+        ]
+        if conflicts:
+            raise SelectorConflictError(conflicts)
         data = _state.load_config() if config is None else config
         target_name, target = _state.get_resource(
             data, "target", target_reference.lstrip("+")
@@ -362,6 +411,11 @@ def resolve(
     if directory is not None:
         config_file = directory / "config"
         credentials_file = directory / "credentials"
+        if directory_source == "target":
+            if target.get("source_config_file"):
+                config_file = _expand(str(target["source_config_file"]))
+            if target.get("source_credentials_file"):
+                credentials_file = _expand(str(target["source_credentials_file"]))
         config_source: FileSource = directory_source
         credentials_source: FileSource = directory_source
     else:
@@ -583,15 +637,60 @@ def session(
 
     A selected profile is passed explicitly as ``profile_name`` (which also makes
     botocore skip its environment-key provider); ambient mode passes no profile
-    so the full default provider chain runs.
+    so the full default provider chain runs. A profile missing from the
+    resolved files raises :class:`OperationalError` naming the profile, where it
+    was selected, and the files searched (see :func:`open_session`).
     """
-    factory = boto3.Session if session_factory is None else session_factory
     kwargs: dict[str, Any] = {}
     if source.profile is not None:
         kwargs["profile_name"] = source.profile
     if region_name is not None:
         kwargs["region_name"] = region_name
-    return factory(**kwargs)
+    return open_session(
+        config_file=source.config_file,
+        credentials_file=source.credentials_file,
+        profile_label=source_label(source),
+        session_factory=session_factory,
+        **kwargs,
+    )
+
+
+def open_session(
+    *,
+    config_file: Path,
+    credentials_file: Path,
+    profile_label: str | None = None,
+    session_factory: Callable[..., Any] | None = None,
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
+    """Construct a boto3 session, turning configuration errors into clean errors.
+
+    ``kwargs`` are passed to ``boto3.Session`` unchanged. botocore raises
+    ``ProfileNotFound`` (and ``ConfigParseError``/``InvalidConfigError`` for
+    unreadable files) while the session is built; each becomes an
+    :class:`OperationalError` naming ``profile_name``, ``profile_label`` (such as
+    ``(from AWS_PROFILE)``), and the config and credentials files, so a stale
+    profile selection never surfaces as a traceback.
+    """
+    factory = boto3.Session if session_factory is None else session_factory
+    profile = kwargs.get("profile_name")
+    label = f" {profile_label}" if profile_label else ""
+    files = f"{display_path(config_file)} or {display_path(credentials_file)}"
+    try:
+        return factory(**kwargs)
+    except ProfileNotFound as error:
+        message = _output.safe_terminal_text(
+            f"AWS profile {profile!r}{label} was not found in {files}. Select an "
+            "existing profile with --profile or AWS_PROFILE, or check "
+            "AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE."
+        )
+        raise OperationalError(message) from error
+    except (ConfigParseError, InvalidConfigError) as error:
+        subject = f"profile {profile!r}{label}" if profile else "the default chain"
+        message = _output.safe_terminal_text(
+            f"Unable to load AWS configuration for {subject} from {files}: {error}"
+        )
+        raise OperationalError(message) from error
 
 
 @contextlib.contextmanager

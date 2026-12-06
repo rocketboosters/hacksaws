@@ -754,18 +754,26 @@ def test_config_option_commands_and_credential_selector(
         "source_profile": "operator",
         "source_location": "east",
     }
+    # Folder flags never mix with a target's profile (no hybrid credential source).
+    with pytest.raises(_credential_source.SelectorConflictError) as conflict:
+        _credential_source.resolve(
+            argparse.Namespace(
+                profile=None, location="west", directory=str(tmp_path), target="+Prod"
+            ),
+            environ={},
+            config=data,
+        )
+    assert "--location, --directory" in str(conflict.value)
+    assert conflict.value.exit_code == _configs.EXIT_USAGE
     selector = _credential_source.resolve(
-        argparse.Namespace(
-            profile=None, location="west", directory=str(tmp_path), target="+Prod"
-        ),
+        argparse.Namespace(profile=None, location=None, directory=None, target="+Prod"),
         environ={},
         config=data,
     )
-    # Explicit folder flags beat the target folder; the target supplies the profile.
     assert selector.profile == "operator"
     assert selector.profile_source == "target"
-    assert selector.config_file == tmp_path.absolute() / "config"
-    assert selector.config_file_source == "--directory"
+    assert selector.config_file == Path.home().absolute() / ".aws-east" / "config"
+    assert selector.config_file_source == "target"
     assert selector.target == "Prod"
 
 

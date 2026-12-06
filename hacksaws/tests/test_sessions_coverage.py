@@ -1965,7 +1965,9 @@ def test_remote_check_scopes_roles_probes_and_restores_environment(
         patch("hacksaws._sessions._identity", return_value=(ACCOUNT, "aws", "arn")),
     ):
         report = _sessions.check_config(
-            _args(target="Prod", account="Prod", remote=True, probe=True)
+            _args(
+                target="Prod", directory=None, account="Prod", remote=True, probe=True
+            )
         )
     assert any("Using target Prod" in warning for warning in report["warnings"])
     assert any("deny-all" in warning for warning in report["warnings"])

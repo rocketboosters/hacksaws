@@ -506,12 +506,24 @@ def _register_session_files(record: object) -> None:
         _register_files(Path(credentials), Path(config))
 
 
-def _layout_metadata(directory: Path) -> dict[str, str]:
-    """Return persisted file paths for a non-standard session-folder layout."""
+def _layout_metadata(directory: Path, *, prefix: str = "") -> dict[str, str]:
+    """Return persisted file paths for a non-standard session-folder layout.
+
+    ``prefix`` is ``source_`` for the source folder of a session, so a split
+    source layout is recorded beside ``source_destination``.
+    """
     layout = (_FILE_LAYOUTS.get() or {}).get(Path(directory).absolute())
     if layout is None:
         return {}
-    return {"credentials_file": str(layout[0]), "config_file": str(layout[1])}
+    return {
+        f"{prefix}credentials_file": str(layout[0]),
+        f"{prefix}config_file": str(layout[1]),
+    }
+
+
+def _registered_files(directory: Path) -> tuple[Path, Path]:
+    """Return the ``(credentials, config)`` pair registered for one folder."""
+    return _credentials_file(directory), _config_file(directory)
 
 
 def _read_ini(path: Path) -> configparser.ConfigParser:
@@ -717,6 +729,8 @@ def _resolve_endpoints(args: Any) -> _Endpoints:
                 profile_source=profile_source,
                 directory_source="target",
                 target=target_name,
+                config_file=target.get("destination_config_file"),
+                credentials_file=target.get("destination_credentials_file"),
             )
         elif saved_profile:
             destination = dataclasses.replace(
@@ -1212,6 +1226,8 @@ def _session_save_plan(
         destination_directory=destination_directory,
         destination_profile=destination_profile,
         region=region,
+        source_files=_registered_files(source_directory),
+        destination_files=_registered_files(destination_directory),
     )
 
 
@@ -1787,6 +1803,7 @@ def mfa_login(context: _configs.Context) -> _configs.Result:
         metadata["source_partition"] = partition
         metadata["source_profile"] = source_profile
         metadata["source_destination"] = str(source_dir.absolute())
+        metadata.update(_layout_metadata(source_dir, prefix="source_"))
         metadata["target"] = target.get("target_name")
         _record(
             destination_dir,
@@ -2045,8 +2062,11 @@ def browser_login(context: _configs.Context) -> _configs.Result:
                 _credentials_file(destination_dir),
                 native_cache,
             ):
-                native = boto3.Session(
-                    profile_name=destination_profile, region_name=region.canonical
+                native = _credential_source.open_session(
+                    config_file=_config_file(destination_dir),
+                    credentials_file=_credentials_file(destination_dir),
+                    profile_name=destination_profile,
+                    region_name=region.canonical,
                 )
                 account, partition, principal = _identity(native, label="browser login")
                 save_accounts, save_discovery_error = _discover_save_accounts(
@@ -2092,6 +2112,7 @@ def browser_login(context: _configs.Context) -> _configs.Result:
                     "source_partition": partition,
                     "source_profile": source_profile,
                     "source_destination": str(source_dir.absolute()),
+                    **_layout_metadata(source_dir, prefix="source_"),
                     "target_account": account,
                     "target_partition": partition,
                     "target": target.get("target_name"),
@@ -2161,8 +2182,11 @@ def browser_login(context: _configs.Context) -> _configs.Result:
             journal, initial_lineage, staging_config, source_profile
         )
         with _aws_environment(staging_config, staging_credentials, staging_cache):
-            intermediate = boto3.Session(
-                profile_name=source_profile, region_name=region.canonical
+            intermediate = _credential_source.open_session(
+                config_file=staging_config,
+                credentials_file=staging_credentials,
+                profile_name=source_profile,
+                region_name=region.canonical,
             )
             source_account, partition, source_principal = _identity(
                 intermediate, label="browser staging login"
@@ -2237,6 +2261,7 @@ def browser_login(context: _configs.Context) -> _configs.Result:
             source_profile=source_profile,
             source_destination=str(source_dir.absolute()),
             target=target.get("target_name"),
+            **_layout_metadata(source_dir, prefix="source_"),
         )
         metadata.update(_region_metadata(region))
         _record(
@@ -2554,8 +2579,12 @@ def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
     with _aws_environment(
         _config_file(source), _credentials_file(source), source_login_cache
     ):
-        authenticated = boto3.Session(
-            profile_name=source_profile, region_name=region.canonical
+        authenticated = _credential_source.open_session(
+            config_file=_config_file(source),
+            credentials_file=_credentials_file(source),
+            profile_label=_credential_source.source_label(endpoints.source),
+            profile_name=source_profile,
+            region_name=region.canonical,
         )
         source_account, partition, source_arn = _identity(
             authenticated, label="authenticated assume-role source"
@@ -3065,6 +3094,7 @@ def _build_assume_journal(
         source_partition=data["source_partition"],
         source_profile=source_profile,
         source_destination=str(source),
+        **_layout_metadata(source, prefix="source_"),
         source_auth_method=(data["source_record"] or {}).get(
             "auth_method", "legacy-mfa" if data["legacy"] else "unmanaged"
         ),
@@ -4035,6 +4065,8 @@ _PUBLIC_SESSION_STRING_FIELDS = {
     "region_warning",
     "credentials_file",
     "config_file",
+    "source_credentials_file",
+    "source_config_file",
 }
 _PUBLIC_SESSION_BOOL_FIELDS = {
     "cache_cleanup_incomplete",
@@ -4215,7 +4247,9 @@ def _verify_status(item: dict[str, Any]) -> dict[str, Any]:
             _config_file(directory), _credentials_file(directory), _native_login_cache()
         ):
             account, partition, arn = _identity(
-                boto3.Session(
+                _credential_source.open_session(
+                    config_file=_config_file(directory),
+                    credentials_file=_credentials_file(directory),
                     profile_name=profile,
                     region_name=(str(item["region"]) if item.get("region") else None),
                 ),
@@ -4420,21 +4454,71 @@ def _known_directories() -> dict[Path, str | None]:
     return directories
 
 
+def _inventory_layouts(
+    directories: dict[Path, str | None],
+) -> dict[Path, tuple[Path, Path]]:
+    """Return non-standard ``(credentials, config)`` pairs keyed by folder.
+
+    Managed session records contribute the layouts they were written with, and
+    the environment's resolved files (``AWS_SHARED_CREDENTIALS_FILE`` and
+    ``AWS_CONFIG_FILE``, see :func:`hacksaws._credential_source.resolve`) win for
+    their folder, which is added to ``directories`` when it is not yet known.
+    """
+    layouts: dict[Path, tuple[Path, Path]] = {}
+    for record in _state.load_sessions().values():
+        for folder_key, prefix in (
+            ("destination", ""),
+            ("source_destination", "source_"),
+        ):
+            folder = record.get(folder_key)
+            credentials = record.get(f"{prefix}credentials_file")
+            config = record.get(f"{prefix}config_file")
+            if all(isinstance(value, str) for value in (folder, credentials, config)):
+                layouts[Path(str(folder)).absolute()] = (
+                    Path(str(credentials)),
+                    Path(str(config)),
+                )
+    source = _credential_source.resolve(types.SimpleNamespace())
+    folder = source.credentials_file.parent.absolute()
+    directories.setdefault(folder, _location_for_directory(folder))
+    layouts[folder] = (source.credentials_file, source.config_file)
+    return layouts
+
+
 def profile_inventory(
     patterns: list[str] | None = None, *, verify: bool = False
 ) -> dict[str, Any]:
-    """Enumerate local profile names without reading or returning credential values."""
+    """Enumerate local profile names without reading or returning credential values.
+
+    Each known AWS folder is scanned through its effective files: the folder's
+    standard ``credentials`` and ``config`` unless the environment's resolved
+    ``AWS_SHARED_CREDENTIALS_FILE``/``AWS_CONFIG_FILE`` or a managed session's
+    recorded layout names other files, which are then reported on each profile
+    as ``credentials_file``/``config_file``.
+    """
     warnings: list[dict[str, str]] = []
     found: dict[tuple[str, str], dict[str, Any]] = {}
     managed = {
         (str(item["destination"]), str(item.get("profile", "default"))): item
         for item in status()
     }
-    for directory, location in _known_directories().items():
+    directories = _known_directories()
+    layouts = _inventory_layouts(directories)
+    for directory, location in directories.items():
         names: set[str] = set()
         profile_regions: dict[str, str] = {}
-        for filename, is_config in (("credentials", False), ("config", True)):
-            path = directory / filename
+        files = layouts.get(
+            directory, (directory / "credentials", directory / "config")
+        )
+        extra = {
+            key: str(path)
+            for key, path, standard in (
+                ("credentials_file", files[0], directory / "credentials"),
+                ("config_file", files[1], directory / "config"),
+            )
+            if path != standard
+        }
+        for path, is_config in ((files[0], False), (files[1], True)):
             try:
                 parser = _read_ini(path)
             except _configs.OperationalError as error:
@@ -4493,6 +4577,7 @@ def profile_inventory(
                     if legacy
                     else None
                 ),
+                **extra,
             }
     profiles = sorted(
         found.values(),
@@ -4877,7 +4962,9 @@ def _upgrade_legacy_browser_lineage(
         with _aws_environment(
             _config_file(destination), _credentials_file(destination), root
         ):
-            active = boto3.Session(
+            active = _credential_source.open_session(
+                config_file=_config_file(destination),
+                credentials_file=_credentials_file(destination),
                 profile_name=profile,
                 region_name=_profile_region(destination, profile),
             )
@@ -5057,7 +5144,9 @@ def _tracked_login_cache_plan(  # noqa: PLR0911
                         current_region = session.get("region") or _profile_region(
                             destination, profile
                         )
-                        active = boto3.Session(
+                        active = _credential_source.open_session(
+                            config_file=_config_file(destination),
+                            credentials_file=_credentials_file(destination),
                             profile_name=profile,
                             region_name=(
                                 str(current_region) if current_region else None
@@ -5412,6 +5501,15 @@ def logout_all(args: Any) -> dict[str, Any]:
     return {"outcomes": outcomes, "errors": errors}
 
 
+def _target_files(target: dict[str, Any], prefix: str) -> dict[str, str]:
+    """Return a target endpoint's recorded split-layout files, if any."""
+    return {
+        field: str(target[f"{prefix}_{field}"])
+        for field in ("config_file", "credentials_file")
+        if target.get(f"{prefix}_{field}")
+    }
+
+
 def explain_target(value: str) -> dict[str, Any]:
     """Resolve a target without authenticating."""
     data = _state.load_config()
@@ -5437,12 +5535,19 @@ def explain_target(value: str) -> dict[str, Any]:
             "partition": account["partition"],
             "profile": target.get("source_profile", "default"),
             "directory": source_directory,
+            **_target_files(target, "source"),
         },
         "destination": {
             "profile": target.get(
                 "destination_profile", target.get("source_profile", "default")
             ),
             "directory": destination_directory,
+            **(
+                _target_files(target, "destination")
+                if target.get("destination_directory")
+                or target.get("destination_location")
+                else _target_files(target, "source")
+            ),
         },
         "cache_max_age": data["cache"]["max_age"],
     }
@@ -5512,6 +5617,8 @@ def _check_config(args: Any, stack: contextlib.ExitStack[Any]) -> dict[str, Any]
                     if configured["id"] == account
                     and configured["partition"] == partition
                 }
+        except _credential_source.SelectorConflictError:
+            raise
         except _configs.OperationalError as error:
             errors.append(f"Remote resources unverifiable: {error}")
     scoped_policies: set[str] | None = None
@@ -5608,6 +5715,8 @@ def _check_config(args: Any, stack: contextlib.ExitStack[Any]) -> dict[str, Any]
                             f"Boundary {name} deny-all AssumeRole probe succeeded; "
                             "credentials were discarded."
                         )
+        except _credential_source.SelectorConflictError:
+            raise
         except _configs.OperationalError as error:
             errors.append(f"Remote resources unverifiable: {error}")
     report: dict[str, Any] = {"ok": not errors, "errors": errors, "warnings": warnings}

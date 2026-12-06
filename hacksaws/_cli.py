@@ -3012,6 +3012,10 @@ def _run_resource(args: argparse.Namespace) -> _configs.Result:
                 patch["source_account"] = args.source_account
             if args.source_profile:
                 patch["source_profile"] = args.source_profile
+            if args.source_location or args.source_directory:
+                # A recorded split layout belongs to the replaced source folder.
+                item.pop("source_config_file", None)
+                item.pop("source_credentials_file", None)
             if args.source_location:
                 item.pop("source_directory", None)
                 patch["source_location"] = _state.normalize_location(
@@ -3027,6 +3031,9 @@ def _run_resource(args: argparse.Namespace) -> _configs.Result:
             if args.clear_boundary:
                 _, item = _state.get_resource(data, kind, args.resource_name)
                 item.pop("boundary", None)
+            if args.clear_destination or args.to or args.to_directory:
+                item.pop("destination_config_file", None)
+                item.pop("destination_credentials_file", None)
             if args.clear_destination:
                 for field in (
                     "destination_location",

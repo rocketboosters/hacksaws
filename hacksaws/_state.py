@@ -484,6 +484,7 @@ def _validate_resources(data: dict[str, Any]) -> None:
             "destination_profile",
             "destination_location",
             "destination_directory",
+            *TARGET_FILE_FIELDS,
             "boundary",
             "description",
             "region",
@@ -537,6 +538,7 @@ def _validate_resources(data: dict[str, Any]) -> None:
                 if type(target[field]) is not str:
                     raise OperationalError(f"Target {name!r} {field} must be text.")
                 normalize_location(target[field])
+        _validate_target_files(name, target)
         boundary = target.get("boundary")
         if boundary is not None and type(boundary) is not str:
             raise OperationalError(f"Target {name!r} boundary reference must be text.")
@@ -552,6 +554,58 @@ def _validate_resources(data: dict[str, Any]) -> None:
                 label=f"Target {name!r} region",
                 partition=account["partition"],
             )
+
+
+TARGET_FILE_FIELDS = (
+    "source_config_file",
+    "source_credentials_file",
+    "destination_config_file",
+    "destination_credentials_file",
+)
+"""Optional target paths recorded only for a split (non-standard) file layout."""
+
+
+def _validate_target_files(name: str, target: dict[str, Any]) -> None:
+    """Validate optional split-layout file paths recorded on one target.
+
+    A saved endpoint's session folder is its credentials file's folder, so a
+    recorded ``*_credentials_file`` must live in that endpoint's folder; a
+    recorded ``*_config_file`` may live anywhere. Targets without these fields
+    use the folder's standard ``config`` and ``credentials`` files.
+    """
+    for prefix in ("source", "destination"):
+        fields = [
+            field
+            for field in (f"{prefix}_config_file", f"{prefix}_credentials_file")
+            if field in target
+        ]
+        if not fields:
+            continue
+        raw_directory = target.get(f"{prefix}_directory")
+        raw_location = target.get(f"{prefix}_location")
+        if raw_directory is None and raw_location is None:
+            raise OperationalError(
+                f"Target {name!r} {fields[0]} requires a {prefix} location or "
+                "directory."
+            )
+        for field in fields:
+            value = target[field]
+            if type(value) is not str or not Path(value).is_absolute():
+                raise OperationalError(
+                    f"Target {name!r} {field} must be an absolute path."
+                )
+        credentials = target.get(f"{prefix}_credentials_file")
+        if credentials is not None:
+            folder = (
+                Path(raw_directory)
+                if raw_directory is not None
+                else aws_directory(raw_location).expanduser()
+            ).absolute()
+            if Path(credentials).parent != folder:
+                raise OperationalError(
+                    f"Target {name!r} {prefix}_credentials_file must be inside its "
+                    f"{prefix} folder {folder}."
+                )
 
 
 CONFIG_OPTION_PATTERNS: dict[str, dict[str, object]] = {

@@ -176,6 +176,15 @@ _SELECTOR_SPELLINGS = {
 }
 
 
+def _selector_option(argument: str) -> str:
+    """Return the option spelling of ``--name=value``, ``-dVALUE``, or a token."""
+    if argument.startswith("--"):
+        return argument.partition("=")[0]
+    if argument.startswith("-"):
+        return argument[:2]  # attached short value such as -d/path
+    return argument
+
+
 def validate_selector_arguments(arguments: list[str]) -> None:
     """Reject duplicated and contradictory IAM selectors before argparse merges them."""
     if not arguments or arguments[0] not in {
@@ -188,8 +197,10 @@ def validate_selector_arguments(arguments: list[str]) -> None:
     }:
         return
     found: dict[str, str] = {}
-    for token in arguments[1:]:
-        option = token.partition("=")[0]
+    for argument in arguments[1:]:
+        if argument == "--":
+            break
+        option = _selector_option(argument)
         for logical, spellings in _SELECTOR_SPELLINGS.items():
             if option not in spellings:
                 continue

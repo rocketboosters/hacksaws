@@ -61,6 +61,8 @@ class SavePlan:
     description: str | None = None
     interactive: bool = False
     config_fingerprint: str | None = dataclasses.field(default=None, repr=False)
+    source_files: tuple[Path, Path] | None = None
+    destination_files: tuple[Path, Path] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,14 +104,56 @@ def _logical_location(directory: Path) -> str | None:
     return None
 
 
-def _endpoint(directory: Path, profile: str, *, prefix: str) -> dict[str, str]:
-    location = _logical_location(directory)
+def _endpoint(
+    directory: Path,
+    profile: str,
+    *,
+    prefix: str,
+    files: tuple[Path, Path] | None = None,
+) -> dict[str, str]:
+    """Return target fields for one endpoint.
+
+    ``files`` is the endpoint's ``(credentials, config)`` pair. Each file that
+    differs from the folder's standard file is recorded as
+    ``{prefix}_credentials_file`` or ``{prefix}_config_file`` so a split layout
+    (for example ``AWS_CONFIG_FILE`` outside the credentials folder) survives the
+    save; standard layouts record only the folder, exactly as before.
+    """
+    folder = directory.expanduser().absolute()
+    location = _logical_location(folder)
     result = {f"{prefix}_profile": profile}
     if location is None:
-        result[f"{prefix}_directory"] = str(directory.expanduser().absolute())
+        result[f"{prefix}_directory"] = str(folder)
     else:
         result[f"{prefix}_location"] = location
+    if files is not None:
+        credentials, config = (path.expanduser().absolute() for path in files)
+        if credentials != folder / "credentials":
+            result[f"{prefix}_credentials_file"] = str(credentials)
+        if config != folder / "config":
+            result[f"{prefix}_config_file"] = str(config)
     return result
+
+
+def _distinct_destination(plan: SavePlan) -> bool:
+    """Return whether a plan's destination differs from its source endpoint."""
+    return (
+        plan.source_directory != plan.destination_directory
+        or plan.source_profile != plan.destination_profile
+    )
+
+
+def _plan_files(
+    directory: Path, files: tuple[Path, Path] | None
+) -> tuple[Path, Path] | None:
+    """Normalize an endpoint's file pair, dropping a standard folder layout."""
+    if files is None:
+        return None
+    folder = directory.expanduser().absolute()
+    credentials, config = (Path(path).expanduser().absolute() for path in files)
+    if (credentials, config) == (folder / "credentials", folder / "config"):
+        return None
+    return credentials, config
 
 
 def _configured_boundary(
@@ -171,9 +215,18 @@ def prepare(
     destination_directory: Path,
     destination_profile: str,
     region: str,
+    source_files: tuple[Path, Path] | None = None,
+    destination_files: tuple[Path, Path] | None = None,
 ) -> SavePlan:
-    """Freeze locally knowable save inputs and reject known conflicts pre-auth."""
+    """Freeze locally knowable save inputs and reject known conflicts pre-auth.
+
+    ``source_files`` and ``destination_files`` are each endpoint's
+    ``(credentials, config)`` pair when it differs from the folder's standard
+    files; a saved target records them so it resolves to the same files later.
+    """
     config = _state.load_config()
+    source_files = _plan_files(source_directory, source_files)
+    destination_files = _plan_files(destination_directory, destination_files)
     requested = bool(getattr(args, "save", False) or getattr(args, "save_name", None))
     advanced = {
         "--save-source-account": getattr(args, "save_source_account", None),
@@ -210,12 +263,15 @@ def prepare(
         raise OperationalError("--save-external-id requires a role to save.")
     if requested and name:
         known_target = {
-            **_endpoint(source_directory, source_profile, prefix="source"),
+            **_endpoint(
+                source_directory, source_profile, prefix="source", files=source_files
+            ),
             **(
                 _endpoint(
                     destination_directory,
                     destination_profile,
                     prefix="destination",
+                    files=destination_files,
                 )
                 if (
                     source_directory.absolute() != destination_directory.absolute()
@@ -258,6 +314,8 @@ def prepare(
         store_policy_as=str(store_policy_as) if store_policy_as else None,
         role=str(role) if role else None,
         policy=str(policy) if policy else None,
+        source_files=source_files,
+        destination_files=destination_files,
         external_id=str(external_id) if external_id else None,
         duration=_requested_duration(args, boundary),
         description=(
@@ -596,17 +654,20 @@ def persist(
     if plan.requested and target_name:
         target = {
             "source_account": source_name,
-            **_endpoint(plan.source_directory, plan.source_profile, prefix="source"),
+            **_endpoint(
+                plan.source_directory,
+                plan.source_profile,
+                prefix="source",
+                files=plan.source_files,
+            ),
             **(
                 _endpoint(
                     plan.destination_directory,
                     plan.destination_profile,
                     prefix="destination",
+                    files=plan.destination_files,
                 )
-                if (
-                    plan.source_directory != plan.destination_directory
-                    or plan.source_profile != plan.destination_profile
-                )
+                if _distinct_destination(plan)
                 else {}
             ),
             **({"boundary": boundary_name} if boundary_name else {}),
@@ -685,6 +746,10 @@ def recovery_plan(
         session.get("source_profile") or session.get("profile") or "default"
     )
     destination_profile = str(session.get("profile") or "default")
+    destination_files = _recorded_files(session, prefix="")
+    source_files = _recorded_files(session, prefix="source_")
+    if source_files is None and source == destination:
+        source_files = destination_files
     role = session.get("role")
     policy = getattr(args, "policy", None) or session.get("policy_reference")
     external_id = getattr(args, "external_id", None)
@@ -709,7 +774,25 @@ def recovery_plan(
         destination_directory=destination,
         destination_profile=destination_profile,
         region=str(session.get("region") or "us-east-1"),
+        source_files=source_files,
+        destination_files=destination_files,
     )
+
+
+def _recorded_files(
+    session: dict[str, Any], *, prefix: str
+) -> tuple[Path, Path] | None:
+    """Return a session record's ``(credentials, config)`` split layout, if any.
+
+    Sessions record ``credentials_file``/``config_file`` for their destination
+    folder and ``source_credentials_file``/``source_config_file`` for a source
+    folder, only when the layout is non-standard.
+    """
+    credentials = session.get(f"{prefix}credentials_file")
+    config = session.get(f"{prefix}config_file")
+    if isinstance(credentials, str) and isinstance(config, str):
+        return Path(credentials), Path(config)
+    return None
 
 
 def outcome_data(outcome: SaveOutcome) -> dict[str, Any]:
