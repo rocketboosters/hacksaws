@@ -45,9 +45,11 @@ and role plans that change a trust or inline policy document (`trust set`/
 semantic diff of the document so the reviewer approves the exact permission or
 trust change, in both the human plan and the JSON/`--dry-run` envelope. Policy
 documents describe permissions rather than secrets, but treat plan output with
-the same care as the policy file itself. Tag values remain non-reversible
-summaries, plan diffs are never written to command history, and recovery
-journals keep only the credential-free state needed to resume or compensate.
+the same care as the policy file itself. Trust-policy diffs include `Condition`
+values such as `sts:ExternalId`, so review and share plan output accordingly.
+Tag values remain non-reversible summaries, plan diffs are never written to
+command history, and recovery journals keep only the credential-free state
+needed to resume or compensate.
 
 Logout never preserves intermediate authenticated credentials. It edits only the
 managed profile section using fingerprints and leaves unrelated file data

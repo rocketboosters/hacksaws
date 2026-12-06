@@ -125,6 +125,9 @@ changes still apply. When a real change is applied, the document is sent as
 written. Drift checks and recovery journals keep hashing the exact raw
 documents.
 
+Trust-policy diffs include `Condition` values such as `sts:ExternalId`, so
+review and share plan output accordingly.
+
 The complete role command families are:
 
 ```text

@@ -26,6 +26,7 @@ from hacksaws.tests.test_iam_role_cli import FakeService
 from hacksaws.tests.test_iam_role_cli import Tty
 from hacksaws.tests.test_iam_role_cli import context
 from hacksaws.tests.test_iam_role_cli import parse
+from hacksaws.tests.test_iam_role_cli import role_snapshot
 
 OTHER = "arn:aws:iam::123456789012:role/Other"
 # IAM-equivalent spelling of TRUST: single Statement object, list values,
@@ -324,3 +325,79 @@ def test_role_create_dry_run_diffs_trust_from_absent(
     assert document["document"] == "trust policy"
     assert document["diff"][:2] == ["--- absent", "+++ proposed"]
     assert f"+    - {CALLER}" in document["diff"]
+
+
+MUTATING_PREFIXES = (
+    "update_",
+    "put_",
+    "delete_",
+    "create_",
+    "tag_",
+    "untag_",
+    "attach_",
+    "detach_",
+    "add_",
+    "remove_",
+)
+
+
+def _tagged_service(monkeypatch: pytest.MonkeyPatch) -> FakeService:
+    fake = FakeService(
+        role_snapshot(
+            tags={
+                roles.MANAGED_TAG: "true",
+                roles.OWNER_TAG: CALLER,
+                roles.ORIGIN_TAG: "legacy",
+            }
+        )
+    )
+    monkeypatch.setattr(cli, "_service", lambda _context: fake)
+    monkeypatch.setattr(
+        cli.recovery,
+        "begin_journal",
+        lambda *_args, **_kwargs: pytest.fail("a NOOP plan must not journal"),
+    )
+    _configs.configure_output()
+    return fake
+
+
+def test_noop_role_results_use_no_change_code(
+    tmp_path: Path, service: FakeService
+) -> None:
+    del service
+    trust = _write(tmp_path, "trust.json", COSMETIC_TRUST)
+    policy = _write(tmp_path, "policy.json", COSMETIC_POLICY)
+    results = [
+        _dispatch(["trust", "set", "Agent", str(trust), "--yes"]),
+        _dispatch(["inline-policy", "put", "Agent", "Read", str(policy), "--yes"]),
+    ]
+    for result in results:
+        assert result.code == "IAM_ROLE_NO_CHANGE"
+        assert _data(result)["classification"] == "no-change"
+        assert _data(result)["details"]["resultCode"] == "IAM_ROLE_NO_CHANGE"
+
+
+def test_role_update_semantic_noop_dispatch_makes_no_aws_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _tagged_service(monkeypatch)
+    iam = RecordingIam()
+    result = cli.dispatch(parse(["update", "Agent", "--yes"]), context(iam=iam))
+    assert result is not None
+    assert result.code == "IAM_ROLE_NO_CHANGE"
+    assert _data(result)["classification"] == "no-change"
+    assert _data(result)["journalId"] is None
+    assert not [name for name, _ in iam.calls if name.startswith(MUTATING_PREFIXES)]
+
+
+def test_role_update_plan_does_not_claim_dependency_removal(
+    tmp_path: Path, service: FakeService
+) -> None:
+    del service
+    source = _write(tmp_path, "changed.json", CHANGED_TRUST)
+    result = _dispatch(["update", "Agent", "--trust-policy", str(source), "--dry-run"])
+    actions = [item["action"] for item in _data(result)["operations"]]
+    assert not [action for action in actions if action.startswith("detach_")]
+    changed = {item["field"] for item in _data(result)["plan"]["changes"]}
+    assert not changed & {"attached policies", "inline policies", "instance profiles"}
+    assert "attached policies" not in result.message

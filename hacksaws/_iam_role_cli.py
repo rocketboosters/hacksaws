@@ -1095,6 +1095,9 @@ def _role_plan_view(plan: roles.MutationPlan) -> _mutation_view.ChangeView:
     )
 
 
+_SNAPSHOT_ONLY_FIELDS = ("attached policies", "inline policies", "instance profiles")
+
+
 def _state_changes(
     before: roles.RoleSnapshot | None,
     after: roles.RoleSpec | roles.RoleSnapshot | None,
@@ -1103,6 +1106,11 @@ def _state_changes(
         return ()
     before_values = _role_state_values(before)
     after_values = _role_state_values(after)
+    if isinstance(after, roles.RoleSpec):
+        # Specs do not carry dependencies; updates and replacements preserve them
+        # (dependency handling is shown separately), so claim no change here.
+        for field in _SNAPSHOT_ONLY_FIELDS:
+            before_values.pop(field, None)
     if (
         before is not None
         and after is not None
@@ -2936,6 +2944,7 @@ def _present_role_result(
         return result
     plan_view = _role_plan_view(plan)
     classification = _result_classification(result, plan)
+    code = "IAM_ROLE_NO_CHANGE" if classification == "no-change" else result.code
     old_data = result.data if isinstance(result.data, Mapping) else {}
     arn_value = old_data.get("arn") or old_data.get("role") or plan_view.arn
     arn = (
@@ -2973,10 +2982,10 @@ def _present_role_result(
         ),
         warnings=warnings,
         plan=plan_view,
-        details={"resultCode": result.code},
+        details={"resultCode": code},
     )
     return Result(
-        result.code,
+        code,
         _mutation_view.result_text(view),
         result.exit_code,
         result.stream,
