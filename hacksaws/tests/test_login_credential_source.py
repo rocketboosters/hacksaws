@@ -175,12 +175,15 @@ def test_write_resolution_files_target_preset_and_name_labels(
     assert named.credentials_file == Path.home() / ".aws-west" / "credentials"
     assert named.credentials_file_source == "--name"
 
-    # A saved target is a secure preset: profile and folder flags never mix in.
+    # A saved target is a secure preset: a profile flag never mixes in, and
+    # folder flags beside it are rejected rather than silently ignored.
+    with pytest.raises(_credential_source.SelectorConflictError, match="--directory"):
+        _credential_source.resolve_write(
+            SimpleNamespace(target="+Saved", directory=str(tmp_path / "flag")),
+            environ=environ,
+        )
     preset = _credential_source.resolve_write(
-        SimpleNamespace(
-            target="+Saved", profile="flag", directory=str(tmp_path / "flag")
-        ),
-        environ=environ,
+        SimpleNamespace(target="+Saved", profile="flag"), environ=environ
     )
     assert preset.profile == "from-target"
     assert preset.credentials_file == tmp_path / "target-aws" / "credentials"
@@ -226,7 +229,7 @@ def test_write_lines_name_destination_files_sources_and_differing_source(
         {**destination.as_dict(), "config_file_source": "session"}
     )
     assert recorded.credentials_file == destination.credentials_file
-    assert "(recorded at login)" in _credential_source.write_lines("x", recorded)[2]
+    assert "(from active session)" in _credential_source.write_lines("x", recorded)[2]
 
 
 # --- endpoints per command ----------------------------------------------------
@@ -586,8 +589,8 @@ def test_default_aws_folder_keeps_historical_session_key_and_logout_finds_it(
     err = capsys.readouterr().err
     assert err.startswith(
         "Restoring original credentials for profile 'dev' (from AWS_PROFILE)\n"
-        "  in ~/.aws/credentials (default)\n"
-        "  and ~/.aws/config (default)\n"
+        "  in ~/.aws/credentials (from active session)\n"
+        "  and ~/.aws/config (from active session)\n"
     )
 
 
@@ -747,7 +750,7 @@ def test_assume_falls_back_to_environment_source_with_split_files(
         f"  into {credentials} (from AWS_SHARED_CREDENTIALS_FILE)\n"
         f"  and {config} (from AWS_CONFIG_FILE)\n"
         "  using source profile 'admin' (from AWS_PROFILE) in "
-        f"{credentials} (from AWS_SHARED_CREDENTIALS_FILE)\n"
+        f"{credentials} (from active session)\n"
     )
     assert _sessions._read_ini(credentials)["agent"]["aws_access_key_id"] == "BOUNDARY"
     assert _sessions._read_ini(config)["profile agent"]["region"] == "us-west-2"

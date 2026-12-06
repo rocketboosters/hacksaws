@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import contextlib
 import fnmatch
 import getpass
@@ -1484,6 +1485,7 @@ def _validate_login(namespace: argparse.Namespace) -> None:
     if getattr(namespace, "role", None) and getattr(namespace, "boundary", None):
         raise _UsageError("--role and --boundary/--as are mutually exclusive.")
     if getattr(namespace, "target", None):
+        _credential_source.reject_target_folder_flags(namespace)
         data = _state.load_config()
         _, target = _state.get_resource(data, "target", namespace.target.lstrip("+"))
         direct_boundary = getattr(namespace, "boundary", None)
@@ -1571,10 +1573,7 @@ def _validate_assume(namespace: argparse.Namespace) -> None:
             raise _UsageError(
                 "A saved target owns its destination and cannot be combined with --self."
             )
-        if namespace.aws_account_name:
-            raise _UsageError(
-                "A saved target supplies its source location; omit --name."
-            )
+        _credential_source.reject_target_folder_flags(namespace)
         if namespace.to or namespace.to_directory or namespace.to_profile:
             raise _UsageError(
                 "A saved target supplies its destination; use --self for an explicit "
@@ -1695,7 +1694,8 @@ def _run_assume(context: _configs.Context) -> _configs.Result:
     plan = _sessions.prepare_assume_role(context)
     preview = _sessions.assume_role_preview(plan)
     destination = "\n".join(_sessions.assume_destination_lines(plan))
-    rendered = f"{destination}\n{_assume_preview_text(preview)}".lstrip("\n")
+    block = "\n".join(_sessions.assume_destination_lines(plan, warnings=False))
+    rendered = f"{block}\n{_assume_preview_text(preview)}".lstrip("\n")
     if bool(context.args.yes) and destination and not _configs.json_output_enabled():
         print(destination, file=sys.stderr, flush=True)  # noqa: T201
     if not bool(context.args.yes):
@@ -1737,15 +1737,44 @@ def _run_assume(context: _configs.Context) -> _configs.Result:
 _MFA_CODE = re.compile(r"\d{6}")
 
 
+def _files_defining_profile(namespace: argparse.Namespace, profile: str) -> list[str]:
+    """Return the resolved AWS files (for display) that define ``profile``.
+
+    Files resolve like the login itself (``-n``/``--directory``, then
+    ``AWS_SHARED_CREDENTIALS_FILE``/``AWS_CONFIG_FILE``, then ``~/.aws``). A
+    selector or file that cannot be read is left to normal validation.
+    """
+    try:
+        source = _credential_source.resolve_write(namespace)
+    except _configs.OperationalError:
+        return []
+    found = []
+    for path, section in (
+        (source.credentials_file, profile),
+        (source.config_file, f"profile {profile}"),
+    ):
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(path, encoding="utf-8")
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        if parser.has_section(section):
+            found.append(_credential_source.display_path(path))
+    return found
+
+
 def _assign_mfa_positionals(namespace: argparse.Namespace) -> None:
     """Resolve ``mfa login`` positionals into PROFILE and CODE unambiguously.
 
     Accepted forms are ``PROFILE CODE``, ``+TARGET CODE``, ``--target NAME CODE``,
     and a lone ``CODE`` (exactly six digits) whose profile then comes from
     ``AWS_PROFILE``/``AWS_DEFAULT_PROFILE`` or the labelled ``default``
-    fallback. A lone non-code value stays the PROFILE (the code is then
-    prompted for or read with ``--mfa-code-stdin``); a lone all-digit value of
-    another length is rejected as an unclear mistyped code or profile.
+    fallback. A lone six-digit value that also names a profile in the resolved
+    config or credentials file is rejected as ambiguous rather than silently
+    using the fallback profile. A lone non-code value stays the PROFILE (the
+    code is then prompted for or read with ``--mfa-code-stdin``); a lone
+    all-digit value of another length is rejected as an unclear mistyped code
+    or profile.
     """
     profile = getattr(namespace, "profile", None)
     if profile is None or getattr(namespace, "mfa_code", None) is not None:
@@ -1757,6 +1786,15 @@ def _assign_mfa_positionals(namespace: argparse.Namespace) -> None:
         return
     if _MFA_CODE.fullmatch(profile):
         namespace.mfa_code, namespace.profile = profile, None
+        defined_in = _files_defining_profile(namespace, profile)
+        if defined_in:
+            namespace.mfa_code, namespace.profile = None, profile
+            raise _UsageError(
+                f"{profile!r} is both a six-digit MFA code and a profile in "
+                f"{' and '.join(defined_in)}. Pass PROFILE CODE explicitly: "
+                f"`hacksaws mfa login {profile} CODE` to use that profile, or "
+                f"`hacksaws mfa login PROFILE {profile}` to use it as the code."
+            )
     elif profile.isdigit():
         raise _UsageError(
             f"{profile!r} is neither a six-digit MFA code nor an unambiguous "
@@ -1890,28 +1928,32 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
         )
     _normalize_logout_selector(context.args)
     _sessions.recover_journal()
-    restored = _sessions.logout_endpoint(context)
+    # Name, report, and restore the destination the logout acts on (a saved
+    # target's destination, or an active session's recorded files), never the
+    # target's source profile or a newly resolved file layout.
+    restored, layout_warnings = _sessions.logout_plan(context)
     if _sessions.logout(context):
-        warnings = _sessions.logout_environment_warnings(context)
+        warnings = _sessions.logout_environment_warnings(context, restored)
         data: dict[str, Any] = {
-            "profile": context.profile,
+            "profile": restored.profile_name,
             "changed": True,
             "credentials": restored.as_dict(),
         }
-        if warnings:
-            data["warnings"] = list(warnings)
+        if layout_warnings or warnings:
+            data["warnings"] = [*layout_warnings, *warnings]
         return _configs.Result(
             "LOGOUT",
             "\n".join(
                 (
-                    f"Logged out of profile {context.profile}",
+                    f"Logged out of profile {restored.profile_name}",
                     *(f"Warning: {warning}" for warning in warnings),
                 )
             ),
             data=data,
         )
-    credentials = context.credential_source
-    legacy_active = context.storage_path.exists()
+    credentials = restored
+    legacy_backup = _aws.storage_path(credentials)
+    legacy_active = legacy_backup.exists()
     if legacy_active and not _configs.json_output_enabled():
         print(  # noqa: T201
             "\n".join(
@@ -1930,17 +1972,17 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
     # AWS_SHARED_CREDENTIALS_FILE/AWS_CONFIG_FILE into later commands). The context
     # must not be re-resolved inside an environment() binding, which hides
     # AWS_PROFILE, so stale-selector warnings also use the real environment.
-    _aws.logout(context)
+    _aws.logout(context, credentials)
     changed = legacy_active
     warnings = (
         _sessions.stale_profile_environment_warnings(
-            context.aws_directory, context.profile
+            credentials.credentials_file.parent, credentials.profile_name
         )
         if changed
         else ()
     )
     data = {
-        "profile": context.profile,
+        "profile": credentials.profile_name,
         "changed": changed,
         "credentials": credentials.as_dict(),
     }
@@ -1951,7 +1993,7 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
         (
             "\n".join(
                 (
-                    f"Logged out of profile {context.profile}",
+                    f"Logged out of profile {credentials.profile_name}",
                     *(f"Warning: {warning}" for warning in warnings),
                 )
             )
@@ -3288,13 +3330,15 @@ def _run_profile(args: argparse.Namespace) -> _configs.Result:
             elif value["changed"]:
                 verb = "Cleared" if action == "clear" else f"Set {value['region']} on"
                 message = f"{verb} {where}."
-                if value["warnings"]:
-                    message += "\nWarning: " + " ".join(value["warnings"])
             else:
                 message = f"{where} already " + (
                     "has no stored region."
                     if value["region"] is None
                     else f"uses {value['region']}."
+                )
+            if not args.json:
+                message = "\n".join(
+                    (message, *(f"Warning: {item}" for item in value["warnings"]))
                 )
             return _configs.Result(
                 f"PROFILE_REGION_{action.upper()}", message, data=value

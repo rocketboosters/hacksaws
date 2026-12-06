@@ -41,6 +41,7 @@ from hacksaws import _credential_source
 from hacksaws import _duration
 from hacksaws import _ecr
 from hacksaws import _history
+from hacksaws import _output
 from hacksaws import _policies
 from hacksaws import _regions
 from hacksaws import _session_save
@@ -478,15 +479,19 @@ def _register_files(credentials: Path, config: Path) -> Path:
     layouts = _FILE_LAYOUTS.get()
     standard = (directory / "credentials", directory / "config")
     existing = (layouts or {}).get(directory)
-    if (existing or standard) == (credentials, config):
-        return directory
-    if layouts is None:
-        raise RuntimeError("Split AWS file layouts require an active command scope.")
     if existing is not None:
+        if existing == (credentials, config):
+            return directory
         raise _configs.OperationalError(
             f"AWS folder {directory} cannot use both {existing[0]} with "
             f"{existing[1]} and {credentials} with {config} in one command."
         )
+    if layouts is None:
+        if standard == (credentials, config):
+            return directory
+        raise RuntimeError("Split AWS file layouts require an active command scope.")
+    # Standard pairings are registered too, so a later split pairing for the
+    # same folder conflicts instead of silently redirecting earlier endpoints.
     layouts[directory] = (credentials, config)
     return directory
 
@@ -496,14 +501,46 @@ def _register_source(source: _credential_source.CredentialSource) -> Path:
     return _register_files(source.credentials_file, source.config_file)
 
 
-def _register_session_files(record: object) -> None:
-    """Register the file pairing a managed session record was written with."""
-    if not isinstance(record, dict):
-        return
+_RESIDUE_METHODS = frozenset({"ecr-only", "browser-cache-residue", "logout-residue"})
+"""Session record methods left after logout; their AWS files are already restored."""
+
+
+def _recorded_files(record: object, folder: Path) -> tuple[Path, Path] | None:
+    """Return the ``(credentials, config)`` files an active session was written with.
+
+    ``folder`` is the session folder the record is keyed by. A record that
+    stores no paths was written with the standard ``FOLDER/credentials`` and
+    ``FOLDER/config`` layout (every 0.4.x record, and any later login whose
+    files were not split), so "standard" is never confused with "unknown". A
+    record storing only one path cannot say which files it changed and is
+    rejected. ``None`` means there is no active session: no record, or residue
+    left after logout whose sections were already restored.
+    """
+    if not isinstance(record, dict) or record.get("auth_method") in _RESIDUE_METHODS:
+        return None
     credentials = record.get("credentials_file")
     config = record.get("config_file")
-    if isinstance(credentials, str) and isinstance(config, str):
-        _register_files(Path(credentials), Path(config))
+    if credentials is None and config is None:
+        directory = Path(folder).expanduser().absolute()
+        return directory / "credentials", directory / "config"
+    if not (isinstance(credentials, str) and isinstance(config, str)):
+        raise _configs.OperationalError(
+            "Managed session record has an invalid file layout; it must record both "
+            "credentials_file and config_file or neither."
+        )
+    return (
+        Path(credentials).expanduser().absolute(),
+        Path(config).expanduser().absolute(),
+    )
+
+
+def _register_session_files(record: object) -> None:
+    """Register the file pairing a managed session record was written with."""
+    if not isinstance(record, dict) or not isinstance(record.get("destination"), str):
+        return
+    files = _recorded_files(record, Path(str(record["destination"])))
+    if files is not None:
+        _register_files(*files)
 
 
 def _layout_metadata(directory: Path, *, prefix: str = "") -> dict[str, str]:
@@ -512,8 +549,9 @@ def _layout_metadata(directory: Path, *, prefix: str = "") -> dict[str, str]:
     ``prefix`` is ``source_`` for the source folder of a session, so a split
     source layout is recorded beside ``source_destination``.
     """
-    layout = (_FILE_LAYOUTS.get() or {}).get(Path(directory).absolute())
-    if layout is None:
+    folder = Path(directory).absolute()
+    layout = (_FILE_LAYOUTS.get() or {}).get(folder)
+    if layout is None or layout == (folder / "credentials", folder / "config"):
         return {}
     return {
         f"{prefix}credentials_file": str(layout[0]),
@@ -651,6 +689,7 @@ class _Endpoints:
 
     source: _credential_source.CredentialSource
     destination: _credential_source.CredentialSource
+    warnings: tuple[str, ...] = ()
 
     @property
     def source_dir(self) -> Path:
@@ -677,13 +716,100 @@ class _Endpoints:
         data: dict[str, Any] = {"credentials": self.destination.as_dict()}
         if self.source != self.destination:
             data["sourceCredentials"] = self.source.as_dict()
+        if self.warnings:
+            data["warnings"] = list(self.warnings)
         return data
 
-    def lines(self, action: str, **options: Any) -> tuple[str, ...]:
-        """Return the human destination block for one write action."""
-        return _credential_source.write_lines(
+    def lines(
+        self, action: str, *, warnings: bool = True, **options: Any
+    ) -> tuple[str, ...]:
+        """Return the human destination block for one write action.
+
+        Layout warnings (an active session overriding newly resolved files)
+        follow the block as ``Warning:`` lines unless ``warnings`` is false.
+        """
+        lines = _credential_source.write_lines(
             action, self.destination, source=self.source, **options
         )
+        if not warnings:
+            return lines
+        return lines + _warning_lines(self.warnings)
+
+
+def _warning_lines(warnings: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Render warnings as terminal-safe ``Warning:`` lines."""
+    return tuple(
+        _output.safe_terminal_text(f"Warning: {warning}") for warning in warnings
+    )
+
+
+def _logout_hint(endpoint: _credential_source.CredentialSource) -> str:
+    """Return the logout command that ends the session ``endpoint`` resolves to."""
+    if endpoint.target and endpoint.profile_source == "target":
+        return f"hacksaws logout +{endpoint.target}"
+    command = f"hacksaws logout {endpoint.profile_name}"
+    if endpoint.location and endpoint.location != "default":
+        command += f" -n {endpoint.location}"
+    return command
+
+
+def _bind_to_session(
+    endpoint: _credential_source.CredentialSource, record: object
+) -> tuple[_credential_source.CredentialSource, tuple[str, ...]]:
+    """Bind an endpoint to the files recorded by its active managed session.
+
+    ``record`` is the session stored under the endpoint's key (credentials
+    folder and profile). While that session is active, every command acting on
+    it uses the files it was written with (see :func:`_recorded_files`), labelled
+    ``(from active session)``, never a layout newly resolved from flags, targets,
+    or ``AWS_CONFIG_FILE``/``AWS_SHARED_CREDENTIALS_FILE``. Otherwise a re-login
+    or logout could pair one file's saved original with another file. Each newly
+    resolved file that differs from the recorded one yields a warning naming the
+    logout that frees the profile to switch files. Without an active session the
+    endpoint is returned unchanged.
+    """
+    folder = endpoint.credentials_file.parent.absolute()
+    files = _recorded_files(record, folder)
+    if files is None:
+        return endpoint, ()
+    credentials, config = files
+    warnings = tuple(
+        f"{_credential_source.describe_file(path, source, endpoint.target)} is "
+        f"ignored for profile {endpoint.profile_name!r} because its active session "
+        f"uses {_credential_source.display_path(recorded)}; run "
+        f"`{_logout_hint(endpoint)}` first to switch files."
+        for path, source, recorded in (
+            (endpoint.credentials_file, endpoint.credentials_file_source, credentials),
+            (endpoint.config_file, endpoint.config_file_source, config),
+        )
+        if Path(path).expanduser().absolute() != recorded
+    )
+    bound = dataclasses.replace(
+        endpoint,
+        credentials_file=credentials,
+        credentials_file_source="session",
+        config_file=config,
+        config_file_source="session",
+    )
+    return bound, warnings
+
+
+def _session_key(endpoint: _credential_source.CredentialSource) -> str:
+    """Return the managed-session key (credentials folder and profile)."""
+    return f"{endpoint.credentials_file.parent.absolute()}::{endpoint.profile_name}"
+
+
+def _bind_endpoints(endpoints: _Endpoints) -> _Endpoints:
+    """Bind both endpoints to their active sessions' recorded files."""
+    sessions = _state.load_sessions()
+    source, source_warnings = _bind_to_session(
+        endpoints.source, sessions.get(_session_key(endpoints.source))
+    )
+    destination, destination_warnings = _bind_to_session(
+        endpoints.destination, sessions.get(_session_key(endpoints.destination))
+    )
+    warnings = tuple(dict.fromkeys((*destination_warnings, *source_warnings)))
+    return _Endpoints(source, destination, warnings)
 
 
 def _endpoints(args: Any) -> _Endpoints:
@@ -695,12 +821,18 @@ def _endpoints(args: Any) -> _Endpoints:
 
 
 def _resolve_endpoints(args: Any) -> _Endpoints:
+    """Resolve both endpoints and bind each to its active session's files."""
+    return _bind_endpoints(_raw_endpoints(args))
+
+
+def _raw_endpoints(args: Any) -> _Endpoints:
     """Resolve the source and destination with the shared write precedence.
 
     The source follows :func:`hacksaws._credential_source.resolve_write`
     (argument or flag > saved target > environment > ``~/.aws`` and a labelled
     ``default`` fallback). The destination is the target's destination, ``--to``,
-    or ``--to-directory``/``--to-profile``, else the source itself.
+    or ``--to-directory``/``--to-profile``, else the source itself. Active
+    sessions are not consulted; :func:`_bind_endpoints` applies them.
     """
     source = _credential_source.resolve_write(args)
     destination = source
@@ -923,7 +1055,12 @@ def _configured_role_before_auth(args: Any) -> str | None:
 
 def _profile_region(directory: Path, profile: str) -> str | None:
     """Read one physical AWS profile region without invoking provider precedence."""
-    parser = _read_ini(_config_file(directory))
+    return _config_region(_config_file(directory), profile)
+
+
+def _config_region(config: Path, profile: str) -> str | None:
+    """Read one profile's physical region from an explicit config file."""
+    parser = _read_ini(config)
     section = _section(profile, config=True)
     value = parser.get(section, "region", fallback="").strip()
     return value or None
@@ -2415,7 +2552,7 @@ def _apply_region_values(
 def _session_is_usable_source(session: dict[str, Any]) -> None:
     """Reject managed records that no longer represent usable AWS credentials."""
     method = session.get("auth_method")
-    if method in {"ecr-only", "browser-cache-residue", "logout-residue"}:
+    if method in _RESIDUE_METHODS:
         raise _configs.OperationalError(
             f"Managed source session is {method}; log in again before assuming a role."
         )
@@ -2440,30 +2577,37 @@ def _assume_endpoints(args: Any) -> _Endpoints:
     labelled ``default`` profile when neither SOURCE nor a saved target is given.
     A bare ``--to-profile`` (or positional DEST) stays in the source's files.
     """
-    resolved = _resolve_endpoints(args)
+    resolved = _raw_endpoints(args)
+    sessions = _state.load_sessions()
+    source, source_warnings = _bind_to_session(
+        resolved.source, sessions.get(_session_key(resolved.source))
+    )
     destination = resolved.destination
     if (
         getattr(args, "to_profile", None)
         and not getattr(args, "to_directory", None)
         and not getattr(args, "to", None)
     ):
+        # A bare destination profile shares the source's files; a file the
+        # source's active session moved keeps that session's label.
+        changes: dict[str, Any] = {}
+        for field in ("credentials_file", "config_file"):
+            if getattr(source, field) != getattr(resolved.source, field):
+                changes[field] = getattr(source, field)
+                changes[f"{field}_source"] = getattr(source, f"{field}_source")
         destination = dataclasses.replace(
             resolved.source,
             profile=_normalize_profile(args.to_profile),
             profile_source="--to-profile",
+            **changes,
         )
-    sessions = _state.load_sessions()
+    destination, destination_warnings = _bind_to_session(
+        destination, sessions.get(_session_key(destination))
+    )
     endpoints = _Endpoints(
-        *(
-            _with_recorded_files(
-                endpoint,
-                sessions.get(
-                    f"{endpoint.credentials_file.parent.absolute()}::"
-                    f"{endpoint.profile_name}"
-                ),
-            )
-            for endpoint in (resolved.source, destination)
-        )
+        source,
+        destination,
+        tuple(dict.fromkeys((*destination_warnings, *source_warnings))),
     )
     _register_source(endpoints.source)
     _register_source(endpoints.destination)
@@ -2686,7 +2830,10 @@ def _assume_public_plan(plan: dict[str, Any]) -> dict[str, Any]:
             "replaceApproved": plan["replace"],
         },
         **(endpoints.descriptor() if isinstance(endpoints, _Endpoints) else {}),
-        "warnings": warnings,
+        "warnings": [
+            *(endpoints.warnings if isinstance(endpoints, _Endpoints) else ()),
+            *warnings,
+        ],
     }
 
 
@@ -3679,13 +3826,19 @@ def assume_role(
         return _assume_role(context, plan)
 
 
-def assume_destination_lines(plan: AssumeRolePlan) -> tuple[str, ...]:
-    """Return the human block naming the files an AssumeRole plan will change."""
+def assume_destination_lines(
+    plan: AssumeRolePlan, *, warnings: bool = True
+) -> tuple[str, ...]:
+    """Return the human block naming the files an AssumeRole plan will change.
+
+    Layout warnings follow as ``Warning:`` lines unless ``warnings`` is false
+    (the interactive preview already lists them).
+    """
     data = plan._data if isinstance(plan, AssumeRolePlan) else {}
     endpoints = data.get("endpoints")
     if not isinstance(endpoints, _Endpoints):
         return ()
-    return endpoints.lines(_LOGIN_ACTIONS["assume"])
+    return endpoints.lines(_LOGIN_ACTIONS["assume"], warnings=warnings)
 
 
 def _assume_role(context: _configs.Context, plan: AssumeRolePlan) -> _configs.Result:
@@ -4116,8 +4269,9 @@ def _public_session(session: dict[str, Any], *, now: datetime) -> dict[str, Any]
     public["destination"] = str(destination)
     public["location"] = _location_for_directory(destination)
     try:
-        public["profile_region"] = _profile_region(
-            destination,
+        files = _recorded_files(session, destination)
+        public["profile_region"] = _config_region(
+            files[1] if files else destination / "config",
             str(public.get("profile") or session.get("profile") or "default"),
         )
     except _configs.OperationalError:
@@ -4242,14 +4396,18 @@ def _verify_status(item: dict[str, Any]) -> dict[str, Any]:
     directory = Path(str(item["destination"]))
     profile = str(item.get("profile", "default"))
     try:
-        _register_session_files(item)
-        with _aws_environment(
-            _config_file(directory), _credentials_file(directory), _native_login_cache()
-        ):
+        # Each item is verified with its own recorded files (a missing path is
+        # that folder's standard file), so sessions sharing a folder with
+        # different layouts never collide in the command's layout registry.
+        credentials = Path(
+            str(item.get("credentials_file") or directory / "credentials")
+        )
+        config = Path(str(item.get("config_file") or directory / "config"))
+        with _aws_environment(config, credentials, _native_login_cache()):
             account, partition, arn = _identity(
                 _credential_source.open_session(
-                    config_file=_config_file(directory),
-                    credentials_file=_credentials_file(directory),
+                    config_file=config,
+                    credentials_file=credentials,
                     profile_name=profile,
                     region_name=(str(item["region"]) if item.get("region") else None),
                 ),
@@ -4613,22 +4771,22 @@ def profile_inventory(
 
 def _selected_profile_endpoint(
     args: Any,
-) -> _credential_source.CredentialSource:
+) -> tuple[_credential_source.CredentialSource, tuple[str, ...]]:
     """Resolve one profile/location selector for local profile configuration.
 
     Uses the shared write precedence: ``--profile``/``--directory``/
     ``--location`` or a saved target, then ``AWS_PROFILE``/
     ``AWS_DEFAULT_PROFILE`` and ``AWS_CONFIG_FILE``/
     ``AWS_SHARED_CREDENTIALS_FILE``, then the labelled ``default`` profile in
-    ``~/.aws``. A managed session's recorded files win for that session, and the
-    file layout is registered for the current command.
+    ``~/.aws``. An active managed session's recorded files win for that session
+    (with layout warnings when the resolved files differ), and the file layout
+    is registered for the current command.
     """
     source = _credential_source.resolve_write(args, profile_flag="--profile")
-    folder = source.credentials_file.parent.absolute()
-    record = _state.load_sessions().get(f"{folder}::{source.profile_name}")
-    source = _with_recorded_files(source, record)
+    record = _state.load_sessions().get(_session_key(source))
+    source, warnings = _bind_to_session(source, record)
     _register_source(source)
-    return source
+    return source, warnings
 
 
 def _profile_region_result(
@@ -4668,20 +4826,31 @@ def _profile_region_result(
 @_scoped
 def profile_region_get(args: Any) -> dict[str, Any]:
     """Return one profile's physical service region without loading credentials."""
-    return _profile_region_result(_selected_profile_endpoint(args))
+    endpoint, warnings = _selected_profile_endpoint(args)
+    result = _profile_region_result(endpoint)
+    result["warnings"] = list(warnings)
+    return result
 
 
 def profile_region_lines(value: dict[str, Any], action: str) -> tuple[str, ...]:
-    """Return the human block naming the config file a region command uses."""
+    """Return the human block naming the config file a region command uses.
+
+    Layout warnings for ``Reading`` follow the block as ``Warning:`` lines.
+    """
     descriptor = value.get("credentials")
     if not isinstance(descriptor, dict):
         return ()
-    return _credential_source.write_lines(
+    reading = action.startswith("Reading")
+    lines = _credential_source.write_lines(
         action,
         _credential_source.CredentialSource.from_dict(descriptor),
         files=("config",),
-        preposition="from" if action.startswith("Reading") else "into",
+        preposition="from" if reading else "into",
     )
+    warnings = value.get("warnings")
+    if reading and isinstance(warnings, list):
+        lines += _warning_lines(warnings)
+    return lines
 
 
 def _rebase_managed_region(
@@ -4740,7 +4909,7 @@ def _rebase_managed_region(
 @_scoped
 def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     """Transactionally persist a profile region and rebase managed logout state."""
-    endpoint = _selected_profile_endpoint(args)
+    endpoint, layout_warnings = _selected_profile_endpoint(args)
     directory = endpoint.credentials_file.parent.absolute()
     profile = endpoint.profile_name
     config_path = _config_file(directory)
@@ -4762,7 +4931,9 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     if clear:
         if current is None:
             result = _profile_region_result(endpoint)
-            result.update(changed=False, previous_region=None, warnings=[])
+            result.update(
+                changed=False, previous_region=None, warnings=list(layout_warnings)
+            )
             return result
         if managed and managed.get("auth_method") == "browser-native":
             raise _configs.OperationalError(
@@ -4797,7 +4968,9 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     selected = resolution.canonical if resolution else None
     if selected == current:
         result = _profile_region_result(endpoint)
-        result.update(changed=False, previous_region=current, warnings=[])
+        result.update(
+            changed=False, previous_region=current, warnings=list(layout_warnings)
+        )
         return result
     _announce(
         args,
@@ -4836,7 +5009,11 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
         changed=True,
         previous_region=current,
         warnings=[
-            "Already-running processes may retain the previous AWS region until restarted."
+            *layout_warnings,
+            (
+                "Already-running processes may retain the previous AWS region "
+                "until restarted."
+            ),
         ],
     )
     return result
@@ -5426,66 +5603,55 @@ def _logout_key(key: str, args: Any) -> dict[str, Any]:
 LOGOUT_ACTION = "Restoring original credentials"
 
 
-def _with_recorded_files(
-    endpoint: _credential_source.CredentialSource, record: object
-) -> _credential_source.CredentialSource:
-    """Use the files a managed session recorded, labelled ``recorded at login``.
+def logout_plan(
+    context: _configs.Context,
+) -> tuple[_credential_source.CredentialSource, tuple[str, ...]]:
+    """Resolve the destination a single logout restores and its layout warnings.
 
-    A session records its files only when they are not the standard
-    ``FOLDER/credentials`` and ``FOLDER/config`` pair; those recorded files are
-    authoritative when restoring or replacing that session.
+    An active managed session is restored in exactly the files it recorded (the
+    standard ``FOLDER/credentials`` and ``FOLDER/config`` pair when it recorded
+    none), labelled ``(from active session)``; a differently resolved layout is
+    reported as a warning instead of being used.
     """
-    if not isinstance(record, dict):
-        return endpoint
-    recorded = (record.get("credentials_file"), record.get("config_file"))
-    if not all(isinstance(item, str) for item in recorded):
-        return endpoint
-    credentials, config = (Path(str(item)) for item in recorded)
-    changes: dict[str, Any] = {}
-    if credentials != endpoint.credentials_file:
-        changes.update(credentials_file=credentials, credentials_file_source="session")
-    if config != endpoint.config_file:
-        changes.update(config_file=config, config_file_source="session")
-    return dataclasses.replace(endpoint, **changes)
+    destination = _raw_endpoints(context.args).destination
+    record = _state.load_sessions().get(_session_key(destination))
+    return _bind_to_session(destination, record)
 
 
 def logout_endpoint(
     context: _configs.Context,
 ) -> _credential_source.CredentialSource:
-    """Resolve the destination a single logout restores.
-
-    A managed session records the files it changed when they are not the
-    standard ``FOLDER/credentials`` and ``FOLDER/config`` pair; those recorded
-    files are authoritative for the restore and are labelled as such.
-    """
-    destination = _resolve_endpoints(context.args).destination
-    folder = destination.credentials_file.parent.absolute()
-    record = _state.load_sessions().get(f"{folder}::{destination.profile_name}")
-    return _with_recorded_files(destination, record)
+    """Resolve the destination a single logout restores (see :func:`logout_plan`)."""
+    return logout_plan(context)[0]
 
 
 @_scoped
 def logout(context: _configs.Context) -> bool:
     """Restore one managed session locally using compare-and-swap sections."""
-    destination = logout_endpoint(context)
-    folder = destination.credentials_file.parent.absolute()
-    key = f"{folder}::{destination.profile_name}"
+    destination, warnings = logout_plan(context)
+    key = _session_key(destination)
     if key in _state.load_sessions():
         _announce(
             context.args,
-            _credential_source.write_lines(
-                LOGOUT_ACTION, destination, preposition="in"
-            ),
+            _credential_source.write_lines(LOGOUT_ACTION, destination, preposition="in")
+            + _warning_lines(warnings),
         )
     return bool(_logout_key(key, context.args)["changed"])
 
 
 @_scoped
-def logout_environment_warnings(context: _configs.Context) -> tuple[str, ...]:
-    """Return stale ambient-profile warnings for the logout destination."""
-    destination = logout_endpoint(context)
+def logout_environment_warnings(
+    context: _configs.Context,
+    destination: _credential_source.CredentialSource | None = None,
+) -> tuple[str, ...]:
+    """Return stale ambient-profile warnings for the logout destination.
+
+    ``destination`` is the endpoint the logout restored (resolved before the
+    logout removed its session); without it the destination is resolved again.
+    """
+    restored = destination or logout_endpoint(context)
     return stale_profile_environment_warnings(
-        _register_source(destination), destination.profile_name
+        _register_source(restored), restored.profile_name
     )
 
 

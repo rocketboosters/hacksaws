@@ -248,12 +248,18 @@ def test_config_check_and_fix_propagate_selector_conflicts(
 def test_write_commands_keep_target_preset_without_hybrid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Profile region with --target ignores --location: the target owns the folder."""
+    """Write commands with --target reject folder flags: the target owns the folder."""
     data = _home(tmp_path, monkeypatch)
+    with pytest.raises(
+        _credential_source.SelectorConflictError, match="--location, --directory"
+    ):
+        _credential_source.resolve_write(
+            SimpleNamespace(target="+Saved", location="west", directory=str(tmp_path)),
+            environ={},
+            config=data,
+        )
     source = _credential_source.resolve_write(
-        SimpleNamespace(target="+Saved", location="west", directory=str(tmp_path)),
-        environ={},
-        config=data,
+        SimpleNamespace(target="+Saved"), environ={}, config=data
     )
     assert source.profile == "from-target"
     assert source.config_file == Path.home().absolute() / ".aws-east" / "config"

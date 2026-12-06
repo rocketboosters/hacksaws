@@ -64,6 +64,9 @@ def _args(**overrides: object) -> argparse.Namespace:
         "yes": False,
     }
     values.update(overrides)
+    if values["target"] and "directory" not in overrides:
+        # Saved targets own their folder and reject --directory.
+        values["directory"] = None
     return argparse.Namespace(**values)
 
 

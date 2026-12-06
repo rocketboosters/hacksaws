@@ -14,9 +14,10 @@ precedence, mirroring ``boto3.Session``::
   ``source_credentials_file`` or source folder > ``AWS_SHARED_CREDENTIALS_FILE``
   > ``~/.aws/credentials``.
 
-A saved target is a complete credential source: read commands reject a target
-combined with ``--location`` or ``--directory`` instead of mixing the target's
-profile with another folder (:class:`SelectorConflictError`).
+A saved target is a complete credential source: read and write commands reject
+a target combined with ``--location``, ``-n/--name``, or ``--directory`` instead
+of mixing the target's profile with another folder
+(:class:`SelectorConflictError`).
 
 Blank ``AWS_*`` values count as unset and ``~`` is expanded. The config and
 credentials files are tracked separately, so they may live in different
@@ -281,7 +282,7 @@ _SOURCE_TEXT = {
     "default": "(default)",
     "fallback": "(fallback)",
     "argument": "(from command argument)",
-    "session": "(recorded at login)",
+    "session": "(from active session)",
     "profile": "(from profile config)",
     "account": "(from account preference)",
     "hacksaws-config": "(from hacksaws config)",
@@ -297,6 +298,17 @@ def _source_text(source: str, target: str | None) -> str:
 def source_label(source: CredentialSource) -> str:
     """Return the parenthesized origin of ``source``'s profile, for messages."""
     return _source_text(source.profile_source, source.target)
+
+
+def describe_file(path: Path, source: str, target: str | None = None) -> str:
+    """Name a resolved AWS file and where it came from, for warnings.
+
+    Environment sources read as ``AWS_CONFIG_FILE=/other/config``; others as
+    ``~/.aws/config (default)``.
+    """
+    if source in {"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"}:
+        return f"{source}={display_path(path)}"
+    return f"{display_path(path)} {_source_text(source, target)}"
 
 
 def display_path(path: Path) -> str:
@@ -319,6 +331,30 @@ class SelectorConflictError(OperationalError):
         )
         self.code = "ARGUMENT_ERROR"
         self.exit_code = EXIT_USAGE
+
+
+_FOLDER_FLAGS = (
+    ("--location", "location"),
+    ("--name", "aws_account_name"),
+    ("--directory", "directory"),
+)
+"""Folder selectors a saved target replaces, as ``(option, attribute)`` pairs."""
+
+
+def reject_target_folder_flags(args: object) -> None:
+    """Raise :class:`SelectorConflictError` for a target combined with folder flags.
+
+    A saved target supplies its own AWS folder (or split files), so
+    ``--location``, ``-n/--name``, and ``-d/--directory`` would silently be
+    ignored beside it; every read and write command rejects the mix instead.
+    """
+    if not getattr(args, "target", None):
+        return
+    conflicts = [
+        option for option, attribute in _FOLDER_FLAGS if getattr(args, attribute, None)
+    ]
+    if conflicts:
+        raise SelectorConflictError(conflicts)
 
 
 def normalize_profile(value: object) -> str | None:
@@ -391,16 +427,7 @@ def resolve(
     target_name: str | None = None
     target: dict[str, Any] = {}
     if target_reference:
-        conflicts = [
-            option
-            for option, attribute in (
-                ("--location", "location"),
-                ("--directory", "directory"),
-            )
-            if getattr(args, attribute, None)
-        ]
-        if conflicts:
-            raise SelectorConflictError(conflicts)
+        reject_target_folder_flags(args)
         data = _state.load_config() if config is None else config
         target_name, target = _state.get_resource(
             data, "target", target_reference.lstrip("+")
@@ -450,12 +477,14 @@ def resolve_write(
     ``args`` may also carry ``aws_account_name`` (the login ``-n/--name``
     location selector, which wins over ``--directory`` as it always has). The
     explicit profile is labelled ``profile_flag`` (a positional ``argument`` for
-    login commands). A saved target is a secure preset for write commands, so
-    profile and folder flags are ignored alongside it (the CLI rejects them);
-    fields the target leaves unset still fall through to the environment. When
+    login commands). A saved target is a secure preset for write commands:
+    folder flags beside it raise :class:`SelectorConflictError`, a profile flag
+    is ignored (the CLI rejects it), and fields the target leaves unset still
+    fall through to the environment. When
     nothing selects a profile, the result names :data:`FALLBACK_PROFILE` with
     source ``fallback`` so write commands never use ambient-chain credentials.
     """
+    reject_target_folder_flags(args)
     target = cast("str | None", getattr(args, "target", None))
     name = (
         None if target else cast("str | None", getattr(args, "aws_account_name", None))

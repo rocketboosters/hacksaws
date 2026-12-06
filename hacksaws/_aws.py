@@ -58,30 +58,44 @@ def _profile_section(
     return parser[profile]
 
 
-def logout(context: _configs.Context) -> None:
-    """Restore static credentials when a temporary login is active."""
-    if not context.storage_path.exists():
+def storage_path(source: _credential_source.CredentialSource) -> Path:
+    """Return the legacy static-credential backup beside ``source``'s credentials."""
+    return source.credentials_file.parent / f"{source.profile_name}.store.credentials"
+
+
+def logout(
+    context: _configs.Context,
+    destination: _credential_source.CredentialSource | None = None,
+) -> None:
+    """Restore static credentials when a temporary login is active.
+
+    ``destination`` names the profile and credentials file to restore, such as a
+    saved target's destination; it defaults to the context's credential source.
+    """
+    source = destination or context.credential_source
+    backup = storage_path(source)
+    if not backup.exists():
         return
 
     credentials = _read_config(
-        context.credentials_path,
+        source.credentials_file,
         description="credentials",
     )
-    storage = _read_config(context.storage_path, description="credential backup")
-    credentials[context.profile] = _profile_section(
+    storage = _read_config(backup, description="credential backup")
+    credentials[source.profile_name] = _profile_section(
         storage,
-        context.profile,
+        source.profile_name,
         description="credential backup",
     )
     _write_config(
-        context.credentials_path,
+        source.credentials_file,
         credentials,
         description="credentials",
     )
     try:
-        context.storage_path.unlink()
+        backup.unlink()
     except OSError as error:
-        message = f"Unable to remove credential backup {context.storage_path}: {error}"
+        message = f"Unable to remove credential backup {backup}: {error}"
         raise _configs.OperationalError(message) from error
 
 
