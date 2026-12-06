@@ -898,9 +898,6 @@ def test_execution_role_reference_case_and_confirmation_helpers(
     assert cli._apply_case("", "snake") == ""
     assert cli._apply_case("hello world", "snake") == "hello_world"
     assert cli._apply_case("hello world", "kebab") == "hello-world"
-    monkeypatch.setattr(cli.sys, "stdin", Tty(True))
-    monkeypatch.setattr(cli, "_input", lambda _prompt: "Agent")
-    assert cli._confirm_exact("delete", "Agent", yes=False)
 
 
 def test_document_and_trust_creation_variants(

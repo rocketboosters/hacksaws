@@ -16,6 +16,7 @@ from typing import cast
 import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
+from rich.text import Text
 
 from hacksaws import _aws_env
 from hacksaws import _configs
@@ -1226,7 +1227,12 @@ def with_credentials(
     message = (
         f"{source.text()}\n\n{result.message}" if result.message else result.message
     )
-    return replace(result, message=message, data=data)
+    rich_message = (
+        Text.assemble(f"{source.text()}\n\n", result.rich_message)
+        if result.rich_message is not None
+        else None
+    )
+    return replace(result, message=message, data=data, rich_message=rich_message)
 
 
 def recovery_result(args: argparse.Namespace) -> _configs.Result:

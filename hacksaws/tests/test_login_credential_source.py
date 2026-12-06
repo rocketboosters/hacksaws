@@ -1010,13 +1010,11 @@ def test_policy_and_role_prompts_show_credentials_before_confirmation(
     capsys.readouterr()
     with _credential_source.confirming(_source()):
         assert _iam_role_cli._confirm_plan(args, plan)  # type: ignore[arg-type]
-        assert _iam_role_cli._confirm_exact("Detach", "yes", yes=False)
     printed = capsys.readouterr().out
     # The plan prompt prints credentials, then the styled plan, then asks.
     assert printed.startswith("Credentials: profile 'admin'")
     assert printed.index("Credentials:") < printed.index("PLAN")
-    assert role_prompts[0].startswith("Type 'yes'")
-    assert role_prompts[1].startswith("Credentials: profile 'admin'")
+    assert role_prompts == ["Type 'yes' to apply this exact plan: "]
 
 
 def test_iam_dispatch_binds_credentials_for_adapter_confirmations(

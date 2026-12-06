@@ -1772,20 +1772,6 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
     return Result("IAM_ROLE_LIST", "\n".join(lines), data=data)
 
 
-def _confirm_exact(action: str, expected: str, *, yes: bool) -> bool:
-    if yes:
-        return True
-    if not sys.stdin.isatty():
-        return False
-    return (
-        _input(
-            _credential_source.confirmation_header()
-            + f"{action}. Type {expected!r} to confirm: "
-        ).strip()
-        == expected
-    )
-
-
 def _looks_like_file(value: str) -> bool:
     path = Path(value).expanduser()
     return (
