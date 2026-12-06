@@ -15,6 +15,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _iam_cleanup
 from hacksaws import _iam_cli
 from hacksaws import _iam_recovery
@@ -925,7 +926,9 @@ def test_recovery_get_and_empty_environment(
     monkeypatch.delenv("AWS_CONFIG_FILE", raising=False)
     monkeypatch.delenv("AWS_SHARED_CREDENTIALS_FILE", raising=False)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
-    with _iam_cli.credential_environment(tmp_path / "config", tmp_path / "credentials"):
+    with _credential_source.environment(
+        _credential_source.for_directory("default", tmp_path)
+    ):
         assert os.environ["AWS_CONFIG_FILE"].endswith("config")
     assert "AWS_CONFIG_FILE" not in os.environ
     _iam_recovery.clear_handlers()
@@ -949,21 +952,32 @@ def test_credential_environment_restores_every_provider_variable_exactly(
 ) -> None:
     before = {
         key: f"before-{index}"
-        for index, key in enumerate(_iam_cli._CREDENTIAL_ENVIRONMENT_KEYS)
+        for index, key in enumerate(_credential_source.CREDENTIAL_ENVIRONMENT_KEYS)
     }
     for key, value in before.items():
         monkeypatch.setenv(key, value)
-    config = tmp_path / "selected-config"
-    credentials = tmp_path / "selected-credentials"
-    with _iam_cli.credential_environment(config, credentials):
-        assert os.environ["AWS_CONFIG_FILE"] == str(config)
-        assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == str(credentials)
+    source = _credential_source.CredentialSource(
+        profile="deploy",
+        profile_source="--profile",
+        config_file=tmp_path / "selected-config",
+        config_file_source="--directory",
+        credentials_file=tmp_path / "selected-credentials",
+        credentials_file_source="--directory",
+    )
+    with _credential_source.environment(source):
+        assert os.environ["AWS_CONFIG_FILE"] == str(source.config_file)
+        assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == str(source.credentials_file)
         assert os.environ["AWS_EC2_METADATA_DISABLED"] == "true"
-        for key in _iam_cli._CREDENTIAL_ENVIRONMENT_KEYS[2:]:
-            if key != "AWS_EC2_METADATA_DISABLED":
+        assert os.environ["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] == "true"
+        for key in _credential_source.CREDENTIAL_ENVIRONMENT_KEYS[2:]:
+            if key not in {
+                "AWS_EC2_METADATA_DISABLED",
+                "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+            }:
                 assert key not in os.environ
     assert {
-        key: os.environ.get(key) for key in _iam_cli._CREDENTIAL_ENVIRONMENT_KEYS
+        key: os.environ.get(key)
+        for key in _credential_source.CREDENTIAL_ENVIRONMENT_KEYS
     } == before
 
 
@@ -982,13 +996,15 @@ def test_real_botocore_clients_ignore_all_ambient_endpoint_overrides(
     )
     endpoint_keys = [
         key
-        for key in _iam_cli._CREDENTIAL_ENVIRONMENT_KEYS
+        for key in _credential_source.CREDENTIAL_ENVIRONMENT_KEYS
         if key.startswith("AWS_ENDPOINT_URL")
     ]
     for key in endpoint_keys:
         monkeypatch.setenv(key, "https://attacker.invalid")
 
-    with _iam_cli.credential_environment(selected / "config", selected / "credentials"):
+    with _credential_source.environment(
+        _credential_source.for_directory("deploy", selected)
+    ):
         session = boto3.Session(profile_name="deploy")
         endpoints = {
             name: session.client(name).meta.endpoint_url
@@ -1036,7 +1052,7 @@ def test_real_boto3_provider_freezes_only_selected_profile(
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
     endpoint_keys = [
         key
-        for key in _iam_cli._CREDENTIAL_ENVIRONMENT_KEYS
+        for key in _credential_source.CREDENTIAL_ENVIRONMENT_KEYS
         if key.startswith("AWS_ENDPOINT_URL")
     ]
     for key in endpoint_keys:
@@ -1153,12 +1169,13 @@ def test_target_source_and_recovery_executor_dispatch(
         "boundary": None,
     }
     _state.save_config(data)
-    selector = _configs.CredentialSelector(target="+Ops")
-    directory, profile, account = _iam_cli._selected_source(
-        selector, argparse.Namespace(account=None)
+    source, account = _iam_cli._selected_source(
+        argparse.Namespace(target="+Ops", account=None)
     )
-    assert directory == (tmp_path / "target-aws").absolute()
-    assert profile == "operator"
+    assert source.config_file == (tmp_path / "target-aws").absolute() / "config"
+    assert source.config_file_source == "target"
+    assert source.profile == "operator"
+    assert source.profile_source == "target"
     assert account is not None
     assert account["id"] == "123456789012"
 

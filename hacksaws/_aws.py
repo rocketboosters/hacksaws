@@ -6,11 +6,11 @@ import configparser
 from typing import TYPE_CHECKING
 from typing import cast
 
-import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
 from hacksaws import _configs
+from hacksaws import _credential_source
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -98,12 +98,12 @@ def login(context: _configs.Context) -> None:
         raise _configs.OperationalError(message)
 
     try:
-        session = boto3.Session(profile_name=context.profile)
-        response = session.client("sts").get_session_token(
-            DurationSeconds=cast("int", context.args.lifespan),
-            SerialNumber=profile_configs["mfa_serial"],
-            TokenCode=cast("str", context.args.mfa_code),
-        )
+        with _credential_source.bound_session(context.credential_source) as session:
+            response = session.client("sts").get_session_token(
+                DurationSeconds=cast("int", context.args.lifespan),
+                SerialNumber=profile_configs["mfa_serial"],
+                TokenCode=cast("str", context.args.mfa_code),
+            )
     except (BotoCoreError, ClientError) as error:
         message = f"Unable to start MFA session for {context.profile!r}: {error}"
         raise _configs.OperationalError(message) from error

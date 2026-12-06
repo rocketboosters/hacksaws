@@ -19,13 +19,13 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 from rich.text import Text
 
 from hacksaws import _aws
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _duration
 from hacksaws import _history
 from hacksaws import _iam_cli
@@ -446,8 +446,11 @@ def _credential_selector(parser: argparse.ArgumentParser) -> None:
         "--profile",
         "--name",
         dest="profile",
-        default="default",
-        help="AWS profile used for account-scoped verification (default: default).",
+        help=(
+            "AWS profile that exclusively supplies credentials for verification "
+            "(default: AWS_PROFILE, then AWS_DEFAULT_PROFILE, else the default "
+            "provider chain)."
+        ),
     )
     selector.add_argument(
         "--target",
@@ -456,11 +459,16 @@ def _credential_selector(parser: argparse.ArgumentParser) -> None:
     folder = parser.add_mutually_exclusive_group()
     folder.add_argument(
         "--location",
-        default="default",
-        help="Logical AWS folder location (default: default, meaning ~/.aws).",
+        help=(
+            "Logical AWS folder location for config and credentials, such as west "
+            "for ~/.aws-west (default: AWS_CONFIG_FILE and "
+            "AWS_SHARED_CREDENTIALS_FILE, else ~/.aws)."
+        ),
     )
     folder.add_argument(
-        "-d", "--directory", help="Explicit directory containing AWS config files."
+        "-d",
+        "--directory",
+        help="Explicit directory containing both AWS config and credentials files.",
     )
     parser.add_argument(
         "--no-verify",
@@ -471,26 +479,10 @@ def _credential_selector(parser: argparse.ArgumentParser) -> None:
 
 @contextlib.contextmanager
 def _selected_credential_session(args: argparse.Namespace) -> Iterator[Any]:
-    """Create a Boto3 session bound to one explicit profile and AWS folder."""
-    selector = _configs.resolve_credential_selector(args)
-    if selector.target:
-        data = _state.load_config()
-        _, target = _state.get_resource(data, "target", selector.target.lstrip("+"))
-        profile = str(target.get("source_profile", "default"))
-        directory = (
-            Path(str(target["source_directory"])).expanduser().absolute()
-            if target.get("source_directory")
-            else _state.aws_directory(target.get("source_location")).absolute()
-        )
-    else:
-        profile = selector.profile
-        directory = (
-            selector.directory or _state.aws_directory(selector.location).absolute()
-        )
-    with _iam_cli.credential_environment(
-        directory / "config", directory / "credentials"
-    ):
-        yield boto3.Session(profile_name=profile)
+    """Create a Boto3 session bound to the shared resolver's credential source."""
+    source = _credential_source.resolve(args)
+    with _credential_source.bound_session(source) as session:
+        yield session
 
 
 def _resource_parser(parent: argparse._SubParsersAction[Any], kind: str) -> None:

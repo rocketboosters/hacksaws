@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
 
-import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
@@ -19,6 +18,8 @@ from hacksaws import _output
 if TYPE_CHECKING:
     import argparse
     from collections.abc import Mapping
+
+    from hacksaws import _credential_source
 
 ContainerEngine = Literal["docker", "podman"]
 EXIT_OK = 0
@@ -62,15 +63,24 @@ class OperationalError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Context:
-    """Inputs and derived file locations for a CLI invocation."""
+    """Inputs and derived file locations for a login, logout, or ECR invocation.
+
+    ``profile`` and ``aws_directory`` keep the explicit-selector semantics used by
+    the login and write paths (an omitted profile means ``default``). Use
+    :attr:`credential_source` for the shared, secret-free credential descriptor.
+    """
 
     args: argparse.Namespace
 
     @property
     def profile(self) -> str:
         """Return the AWS profile name for this invocation."""
-        value = cast("str | None", getattr(self.args, "profile", None))
-        return "default" if value in {None, ".", "default"} else value
+        from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
+
+        return (
+            _credential_source.normalize_profile(getattr(self.args, "profile", None))
+            or "default"
+        )
 
     @property
     def container_engine(self) -> ContainerEngine:
@@ -83,15 +93,24 @@ class Context:
     def aws_directory(self) -> Path:
         """Return the directory containing AWS configuration and credentials."""
         account_name = cast("str | None", getattr(self.args, "aws_account_name", None))
+        if account_name:
+            from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
+
+            return _credential_source.location_directory(account_name)
         configured_directory = cast("str", getattr(self.args, "directory", "~/.aws"))
-        value = (
-            "~/.aws"
-            if account_name in {".", "default"}
-            else f"~/.aws-{account_name}"
-            if account_name
-            else configured_directory
+        return Path(configured_directory).expanduser().absolute()
+
+    @property
+    def credential_source(self) -> _credential_source.CredentialSource:
+        """Return the shared credential descriptor bound to this context's folder."""
+        from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
+
+        account_name = cast("str | None", getattr(self.args, "aws_account_name", None))
+        return _credential_source.for_directory(
+            self.profile,
+            self.aws_directory,
+            directory_source="--location" if account_name else "--directory",
         )
-        return Path(value).expanduser().absolute()
 
     @property
     def credentials_path(self) -> Path:
@@ -107,31 +126,6 @@ class Context:
     def storage_path(self) -> Path:
         """Return the backup path used while temporary credentials are active."""
         return self.aws_directory / f"{self.profile}.store.credentials"
-
-
-@dataclasses.dataclass(frozen=True)
-class CredentialSelector:
-    """Resolved local credential source; resolution never performs a login."""
-
-    profile: str = "default"
-    location: str = "default"
-    directory: Path | None = None
-    target: str | None = None
-
-
-def resolve_credential_selector(args: argparse.Namespace) -> CredentialSelector:
-    """Normalize credential selection without AWS side effects."""
-    profile = cast("str", getattr(args, "profile", None) or "default")
-    location = cast("str", getattr(args, "location", None) or "default")
-    directory_value = cast("str | None", getattr(args, "directory", None))
-    return CredentialSelector(
-        profile=profile,
-        location=location,
-        directory=(
-            Path(directory_value).expanduser().absolute() if directory_value else None
-        ),
-        target=cast("str | None", getattr(args, "target", None)),
-    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -199,9 +193,11 @@ class AwsAccount:
     @classmethod
     def from_context(cls, context: Context) -> AwsAccount:
         """Load account identity and region data from an AWS profile."""
+        from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
+
         try:
-            session = boto3.Session(profile_name=context.profile)
-            identity = session.client("sts").get_caller_identity()
+            with _credential_source.bound_session(context.credential_source) as session:
+                identity = session.client("sts").get_caller_identity()
         except (BotoCoreError, ClientError) as error:
             message = f"Unable to load AWS profile {context.profile!r}: {error}"
             raise OperationalError(message) from error

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
@@ -20,6 +19,7 @@ from botocore.exceptions import ClientError
 
 from hacksaws import _aws_env
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _iam_cleanup
 from hacksaws import _iam_policy_cli
 from hacksaws import _iam_recovery
@@ -30,8 +30,8 @@ from hacksaws import _state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from collections.abc import Iterator
     from collections.abc import Mapping
+    from pathlib import Path
 
 
 class IamAdapter(Protocol):
@@ -49,30 +49,6 @@ class IamAdapter(Protocol):
 
 
 _adapters: list[IamAdapter] = []
-_CREDENTIAL_ENVIRONMENT_KEYS = (
-    "AWS_CONFIG_FILE",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_PROFILE",
-    "AWS_DEFAULT_PROFILE",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_SECURITY_TOKEN",
-    "AWS_ROLE_ARN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-    "AWS_EC2_METADATA_DISABLED",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_STS",
-    "AWS_ENDPOINT_URL_IAM",
-    "AWS_ENDPOINT_URL_ACCESSANALYZER",
-    "AWS_ENDPOINT_URL_ACCESS_ANALYZER",
-)
 
 
 def _ensure_builtin_adapters() -> None:
@@ -105,22 +81,33 @@ def add_selector_arguments(
     credentials = parser.add_argument_group("credential selection")
     credentials.add_argument(
         "--profile",
-        default="default" if root else argparse.SUPPRESS,
+        default=fallback,
         metavar="PROFILE",
-        help="AWS profile to use (default: default).",
+        help=(
+            "AWS profile that exclusively supplies credentials (default: "
+            "AWS_PROFILE, then AWS_DEFAULT_PROFILE, else the default provider "
+            "chain)."
+        ),
     )
     credentials.add_argument(
         "--location",
-        default="default" if root else argparse.SUPPRESS,
+        default=fallback,
         metavar="NAME",
-        help="Named AWS directory such as horizon (default: default).",
+        help=(
+            "Named AWS folder such as horizon (~/.aws-horizon) for both config "
+            "and credentials (default: AWS_CONFIG_FILE and "
+            "AWS_SHARED_CREDENTIALS_FILE, else ~/.aws)."
+        ),
     )
     credentials.add_argument(
         "-d",
         "--directory",
         default=fallback,
         metavar="PATH",
-        help="Explicit AWS config directory; cannot be combined with --location.",
+        help=(
+            "Explicit AWS folder for both config and credentials; cannot be "
+            "combined with --location."
+        ),
     )
     credentials.add_argument(
         "--target",
@@ -654,10 +641,15 @@ def _inventory_command_result(args: argparse.Namespace) -> _configs.Result:
         reporter.start("Verifying AWS identity…")
         try:
             context = IamCommandContext.create(args)
-            result = inventory_result(
-                args,
+            result = with_credentials(
+                inventory_result(
+                    args,
+                    context,
+                    progress=lambda event: reporter.update(
+                        _inventory_progress_text(event)
+                    ),
+                ),
                 context,
-                progress=lambda event: reporter.update(_inventory_progress_text(event)),
             )
         except KeyboardInterrupt:
             return _configs.Result(
@@ -802,6 +794,14 @@ def _cleanup_plan_text(data: Mapping[str, object]) -> str:
     return "\n".join(_output.safe_terminal_text(line) for line in lines)
 
 
+def _credentials_prompt_header(context: IamCommandContext | object) -> str:
+    """Return the credentials block shown above an interactive confirmation."""
+    source = getattr(context, "credential_source", None)
+    if not isinstance(source, _credential_source.CredentialSource):
+        return ""
+    return source.text() + "\n\n"
+
+
 def _iam_console_url(context: IamCommandContext) -> str:
     """Return the partition-appropriate IAM console home link."""
     partition = getattr(context, "partition", "aws")
@@ -894,7 +894,11 @@ def cleanup_result(
                 },
             )
         if (
-            input(review + "\n\nType exactly 'yes' to execute this plan:\n> ").strip()
+            input(
+                _credentials_prompt_header(context)
+                + review
+                + "\n\nType exactly 'yes' to execute this plan:\n> "
+            ).strip()
             != "yes"
         ):
             return _configs.Result(
@@ -972,41 +976,14 @@ def _dispatch_cleanup(args: argparse.Namespace) -> _configs.Result:
                 ],
             )
         raise
-    return cleanup_result(args, context)
-
-
-@contextlib.contextmanager
-def credential_environment(config: Path, credentials: Path) -> Iterator[None]:
-    """Temporarily bind Boto3 to exactly one selected shared-config source."""
-    keys = (
-        *_CREDENTIAL_ENVIRONMENT_KEYS,
-        *(
-            key
-            for key in _aws_env.blank_aws_environment_keys(os.environ)
-            if key not in _CREDENTIAL_ENVIRONMENT_KEYS
-        ),
-    )
-    previous = {key: os.environ.get(key) for key in keys}
-    os.environ["AWS_CONFIG_FILE"] = str(config)
-    os.environ["AWS_SHARED_CREDENTIALS_FILE"] = str(credentials)
-    for key in keys[2:]:
-        os.environ.pop(key, None)
-    os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
-    try:
-        yield
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    return with_credentials(cleanup_result(args, context), context)
 
 
 @dataclass(frozen=True)
 class IamCommandContext:
-    """Verified AWS clients and selected local credential source for one IAM command."""
+    """Verified AWS clients and the resolved credential source for one IAM command."""
 
-    selector: _configs.CredentialSelector
+    credential_source: _credential_source.CredentialSource
     config_path: Path
     credentials_path: Path
     session: Any
@@ -1024,15 +1001,20 @@ class IamCommandContext:
         cls,
         args: argparse.Namespace,
         *,
-        session_factory: Callable[..., Any] = boto3.Session,
+        session_factory: Callable[..., Any] | None = None,
     ) -> IamCommandContext:
-        """Resolve local selection, create clients, and verify caller identity only."""
-        selector = _configs.resolve_credential_selector(args)
-        directory, profile, expected_account = _selected_source(selector, args)
-        region_settings = _iam_region_settings(selector, expected_account)
+        """Resolve the credential source, create clients, and verify caller identity.
+
+        A selected profile (flag, target, or ``AWS_PROFILE``) is the only
+        credential provider; without one, boto3's default provider chain runs
+        against the resolved config and credentials files.
+        """
+        factory = boto3.Session if session_factory is None else session_factory
+        source, expected_account = _selected_source(args)
+        region_settings = _iam_region_settings(source.target, expected_account)
         env_region = _aws_env.aws_environment_value("AWS_REGION")
         env_default_region = _aws_env.aws_environment_value("AWS_DEFAULT_REGION")
-        with credential_environment(directory / "config", directory / "credentials"):
+        with _credential_source.environment(source):
             try:
                 higher_precedence_region = any(
                     (
@@ -1045,7 +1027,7 @@ class IamCommandContext:
                 profile_session = (
                     None
                     if higher_precedence_region
-                    else session_factory(profile_name=profile)
+                    else _credential_source.session(source, session_factory=factory)
                 )
                 profile_credentials = (
                     profile_session.get_credentials()
@@ -1054,7 +1036,7 @@ class IamCommandContext:
                 )
                 if profile_session is not None and profile_credentials is None:
                     raise _configs.OperationalError(
-                        f"Selected AWS profile {profile!r} has no credentials."
+                        _credential_source.missing_credentials_message(source)
                     )
                 preference = _regions.resolve_region_preference(
                     explicit=getattr(args, "region", None),
@@ -1087,9 +1069,8 @@ class IamCommandContext:
                     profile_session
                     if profile_session is not None
                     and profile_session.region_name == region_name
-                    else session_factory(
-                        profile_name=profile,
-                        region_name=region_name,
+                    else _credential_source.session(
+                        source, region_name=region_name, session_factory=factory
                     )
                 )
                 credentials = (
@@ -1099,10 +1080,13 @@ class IamCommandContext:
                 )
                 if credentials is None:
                     raise _configs.OperationalError(
-                        f"Selected AWS profile {profile!r} has no credentials."
+                        _credential_source.missing_credentials_message(source)
                     )
+                source = source.with_provider(
+                    _credential_source.credential_provider(credentials)
+                ).with_region(region_name, preference.source)
                 frozen = credentials.get_frozen_credentials()
-                session = session_factory(
+                session = factory(
                     aws_access_key_id=frozen.access_key,
                     aws_secret_access_key=frozen.secret_key,
                     aws_session_token=frozen.token,
@@ -1143,14 +1127,9 @@ class IamCommandContext:
                 f"{expected_account['partition']}:{expected_account['id']}."
             )
         return cls(
-            selector=_configs.CredentialSelector(
-                profile=profile,
-                location=selector.location,
-                directory=directory,
-                target=selector.target,
-            ),
-            config_path=directory / "config",
-            credentials_path=directory / "credentials",
+            credential_source=source,
+            config_path=source.config_file,
+            credentials_path=source.credentials_file,
             session=session,
             iam=iam,
             sts=sts,
@@ -1164,31 +1143,23 @@ class IamCommandContext:
 
 
 def _selected_source(
-    selector: _configs.CredentialSelector, args: argparse.Namespace
-) -> tuple[Path, str, dict[str, Any] | None]:
-    """Resolve target/location/directory precedence without triggering any login."""
+    args: argparse.Namespace,
+) -> tuple[_credential_source.CredentialSource, dict[str, Any] | None]:
+    """Resolve the credential source and expected account without any login."""
     data = _state.load_config()
-    expected_name = args.account
-    if selector.target:
-        _, target = _state.get_resource(data, "target", selector.target.lstrip("+"))
-        directory = (
-            Path(target["source_directory"])
-            if target.get("source_directory")
-            else _state.aws_directory(target.get("source_location"))
-        )
-        profile = str(target.get("source_profile", "default"))
-        expected_name = expected_name or str(target["source_account"])
-    else:
-        directory = selector.directory or _state.aws_directory(selector.location)
-        profile = selector.profile
+    source = _credential_source.resolve(args, config=data)
+    expected_name = getattr(args, "account", None)
+    if not expected_name and source.target:
+        _, target = _state.get_resource(data, "target", source.target)
+        expected_name = str(target["source_account"])
     expected = None
     if expected_name:
         _, expected = _state.get_resource(data, "account", expected_name)
-    return directory.expanduser().absolute(), profile, expected
+    return source, expected
 
 
 def _iam_region_settings(
-    selector: _configs.CredentialSelector,
+    target_name: str | None,
     expected_account: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Return configured IAM-region preference layers without AWS side effects."""
@@ -1196,8 +1167,8 @@ def _iam_region_settings(
     aws = data.get("aws")
     aws_settings = aws if isinstance(aws, dict) else {}
     target_region: str | None = None
-    if selector.target:
-        _, target = _state.get_resource(data, "target", selector.target.lstrip("+"))
+    if target_name:
+        _, target = _state.get_resource(data, "target", target_name)
         value = target.get("region")
         target_region = value if isinstance(value, str) else None
     account_region: str | None = None
@@ -1212,6 +1183,29 @@ def _iam_region_settings(
         "global": global_value if isinstance(global_value, str) else None,
         "aliases": aliases if isinstance(aliases, dict) else {},
     }
+
+
+def with_credentials(
+    result: _configs.Result, context: IamCommandContext | object
+) -> _configs.Result:
+    """Attach the secret-free credential descriptor to one IAM command result.
+
+    Text output gains a ``Credentials:`` header block above the existing
+    message; JSON output gains a ``credentials`` object in its data.
+    """
+    source = getattr(context, "credential_source", None)
+    if not isinstance(source, _credential_source.CredentialSource):
+        return result
+    data = result.data
+    descriptor = source.as_dict()
+    if isinstance(data, dict):
+        data = {**data, "credentials": descriptor}
+    elif data is None:
+        data = {"message": result.message, "credentials": descriptor}
+    message = (
+        f"{source.text()}\n\n{result.message}" if result.message else result.message
+    )
+    return replace(result, message=message, data=data)
 
 
 def recovery_result(args: argparse.Namespace) -> _configs.Result:
@@ -1245,10 +1239,15 @@ def recovery_result(args: argparse.Namespace) -> _configs.Result:
         data = _iam_cleanup.CleanupService(context).rollback_journal(journal_id)
     else:
         data = _iam_recovery.rollback_journal(journal_id, context)
-    return _configs.Result(
-        "IAM_RECOVERY_CONTINUE" if action == "continue" else "IAM_RECOVERY_ROLLBACK",
-        f"IAM recovery {action} completed for {journal_id}.",
-        data=data,
+    return with_credentials(
+        _configs.Result(
+            "IAM_RECOVERY_CONTINUE"
+            if action == "continue"
+            else "IAM_RECOVERY_ROLLBACK",
+            f"IAM recovery {action} completed for {journal_id}.",
+            data=data,
+        ),
+        context,
     )
 
 
@@ -1289,7 +1288,7 @@ def dispatch(args: argparse.Namespace) -> _configs.Result:  # noqa: C901, PLR091
     for adapter in candidates:
         result = adapter.dispatch(args, context)
         if result is not None:
-            return result
+            return with_credentials(result, context)
     return _configs.Result(
         "IAM_LEAF_HELP",
         f"No {args.iam_action} command adapter is installed.",

@@ -277,7 +277,7 @@ def test_aws_login_translates_sts_client_failure(tmp_path: Path) -> None:
     session = MagicMock()
     session.client.return_value.get_session_token.side_effect = client_error
     with (
-        patch("hacksaws._aws.boto3.Session", return_value=session),
+        patch("hacksaws._credential_source.boto3.Session", return_value=session),
         pytest.raises(_configs.OperationalError, match="Unable to start MFA"),
     ):
         _aws.login(context)
@@ -296,7 +296,7 @@ def test_config_models_cover_identity_defaults_and_aws_failure(tmp_path: Path) -
     assert account.partition == "aws"
     with (
         patch(
-            "hacksaws._configs.boto3.Session",
+            "hacksaws._credential_source.boto3.Session",
             side_effect=ClientError(
                 {"Error": {"Code": "Denied", "Message": "no"}}, "Session"
             ),

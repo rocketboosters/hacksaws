@@ -278,7 +278,7 @@ def test_verified_account_and_boundary_adds_use_authoritative_identity(
     session.client.return_value = iam
     with (
         patch("hacksaws._sessions._identity", return_value=identity) as get_identity,
-        patch("hacksaws._cli.boto3.Session", return_value=session),
+        patch("hacksaws._credential_source.boto3.Session", return_value=session),
     ):
         assert _run(["account", "add", "Verified", ACCOUNT_ID]).exit_code == 0
         assert (

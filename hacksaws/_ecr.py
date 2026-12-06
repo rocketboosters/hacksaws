@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _regions
 from hacksaws import _state
 
@@ -104,18 +104,17 @@ def _do_login(
     registry = f"{account_id}.dkr.ecr.{region_name}.{dns_suffix}"
     print(f"[STARTED]: Logging into {registry}", flush=True)  # noqa: T201
     try:
-        aws_session = session or boto3.Session(
-            profile_name=context.profile,
-            region_name=region_name,
-        )
-        client = (
-            aws_session.client("ecr", region_name=region_name)
-            if session is not None
-            else aws_session.client("ecr")
-        )
-        response = client.get_authorization_token(
-            registryIds=[account_id],
-        )
+        if session is not None:
+            response = session.client(
+                "ecr", region_name=region_name
+            ).get_authorization_token(registryIds=[account_id])
+        else:
+            with _credential_source.bound_session(
+                context.credential_source, region_name=region_name
+            ) as aws_session:
+                response = aws_session.client("ecr").get_authorization_token(
+                    registryIds=[account_id],
+                )
         authorization_data = response["authorizationData"][0]
         decoded_token = base64.b64decode(
             authorization_data["authorizationToken"],

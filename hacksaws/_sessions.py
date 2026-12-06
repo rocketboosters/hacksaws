@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import configparser
+import contextlib
 import copy
 import dataclasses
 import fnmatch
@@ -34,6 +35,7 @@ from botocore.exceptions import ClientError
 
 from hacksaws import _aws_env
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _duration
 from hacksaws import _ecr
 from hacksaws import _history
@@ -4191,21 +4193,18 @@ def profile_inventory(
 
 
 def _selected_profile_endpoint(args: Any) -> tuple[Path, str, str | None]:
-    """Resolve one profile/location selector for local profile configuration."""
-    selector = _configs.resolve_credential_selector(args)
-    if selector.target:
-        data = _state.load_config()
-        target_name, target = _state.get_resource(
-            data, "target", selector.target.lstrip("+")
-        )
-        directory = (
-            Path(str(target["source_directory"])).expanduser().absolute()
-            if target.get("source_directory")
-            else _state.aws_directory(target.get("source_location")).absolute()
-        )
-        return directory, _normalize_profile(target.get("source_profile")), target_name
-    directory = selector.directory or _state.aws_directory(selector.location).absolute()
-    return directory, _normalize_profile(selector.profile), None
+    """Resolve one profile/location selector for local profile configuration.
+
+    Profile region editing writes one folder's config file, so it uses only the
+    explicit flag and saved-target layers of the shared resolver; an omitted
+    selector keeps meaning ``default`` in ``~/.aws``.
+    """
+    source = _credential_source.resolve(args, environ={})
+    return (
+        source.config_file.parent,
+        _normalize_profile(source.profile),
+        source.target,
+    )
 
 
 def _profile_region_result(
@@ -5043,7 +5042,8 @@ def check_config(args: Any) -> dict[str, Any]:
     keys = _CONFLICTING_ENV | set(_aws_env.blank_aws_environment_keys(os.environ))
     previous = {key: os.environ.get(key) for key in keys}
     try:
-        return _check_config(args)
+        with contextlib.ExitStack() as stack:
+            return _check_config(args, stack)
     finally:
         for key, value in previous.items():
             if value is None:
@@ -5052,7 +5052,7 @@ def check_config(args: Any) -> dict[str, Any]:
                 os.environ[key] = value
 
 
-def _check_config(args: Any) -> dict[str, Any]:
+def _check_config(args: Any, stack: contextlib.ExitStack[Any]) -> dict[str, Any]:
     """Check local integrity and optionally verify account-scoped remote resources."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -5066,34 +5066,22 @@ def _check_config(args: Any) -> dict[str, Any]:
         account_name, _ = _state.get_resource(data, "account", args.account)
         scoped_accounts.add(account_name.casefold())
     check_session: Any | None = None
-    profile = "default"
+    profile: str | None = None
+    credential_descriptor: dict[str, str | None] | None = None
     account: str | None = None
     partition: str | None = None
     if remote:
         try:
-            selector = _configs.resolve_credential_selector(args)
-            profile = selector.profile
-            if selector.target:
-                target_name, target = _state.get_resource(
-                    data, "target", selector.target.lstrip("+")
-                )
-                profile = target.get("source_profile", "default")
-                source_directory = (
-                    Path(target["source_directory"])
-                    if target.get("source_directory")
-                    else _state.aws_directory(target.get("source_location"))
-                )
-                warnings.append(f"Using target {target_name} credential source.")
-            else:
-                source_directory = selector.directory or _state.aws_directory(
-                    selector.location
-                )
-            os.environ["AWS_CONFIG_FILE"] = str(source_directory / "config")
-            os.environ["AWS_SHARED_CREDENTIALS_FILE"] = str(
-                source_directory / "credentials"
-            )
-            check_session = boto3.Session(profile_name=profile)
+            source = _credential_source.resolve(args, config=data)
+            profile = source.profile
+            if source.target:
+                warnings.append(f"Using target {source.target} credential source.")
+            stack.enter_context(_credential_source.environment(source))
+            check_session = _credential_source.session(source)
             account, partition, _ = _identity(check_session, label="config check")
+            credential_descriptor = source.with_provider(
+                _credential_source.session_provider(check_session)
+            ).as_dict()
             if not scoped_accounts:
                 scoped_accounts = {
                     name.casefold()
@@ -5199,7 +5187,10 @@ def _check_config(args: Any) -> dict[str, Any]:
                         )
         except _configs.OperationalError as error:
             errors.append(f"Remote resources unverifiable: {error}")
-    return {"ok": not errors, "errors": errors, "warnings": warnings}
+    report: dict[str, Any] = {"ok": not errors, "errors": errors, "warnings": warnings}
+    if credential_descriptor is not None:
+        report["credentials"] = credential_descriptor
+    return report
 
 
 def fix_config(args: Any) -> _configs.Result:
@@ -5221,29 +5212,10 @@ def fix_config(args: Any) -> _configs.Result:
         scoped_account_names.add(account_name.casefold())
     elif getattr(args, "remote", False) or getattr(args, "probe", False):
         try:
-            selector = _configs.resolve_credential_selector(args)
-            profile = selector.profile
-            if selector.target:
-                _, target = _state.get_resource(
-                    data, "target", selector.target.lstrip("+")
-                )
-                profile = str(target.get("source_profile", "default"))
-                source_directory = (
-                    Path(str(target["source_directory"])).expanduser().absolute()
-                    if target.get("source_directory")
-                    else _state.aws_directory(target.get("source_location"))
-                )
-            else:
-                source_directory = selector.directory or _state.aws_directory(
-                    selector.location
-                )
-            with _aws_environment(
-                source_directory / "config",
-                source_directory / "credentials",
-                _native_login_cache(),
-            ):
+            source = _credential_source.resolve(args, config=data)
+            with _credential_source.bound_session(source) as fix_session:
                 caller_account, caller_partition, _ = _identity(
-                    boto3.Session(profile_name=profile), label="config fix"
+                    fix_session, label="config fix"
                 )
             scoped_account_names = {
                 name.casefold()
@@ -5306,7 +5278,7 @@ def fix_config(args: Any) -> _configs.Result:
         else:
             unresolved.append(message)
     if getattr(args, "remote", False) or getattr(args, "probe", False):
-        report = _check_config(args)
+        report = check_config(args)
         local_messages = {message for _kind, _name, message in issues}
         for message in report["errors"]:
             if message in local_messages:

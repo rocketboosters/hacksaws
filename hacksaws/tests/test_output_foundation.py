@@ -16,6 +16,7 @@ from rich.text import Text
 
 from hacksaws import _cli
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _output
 from hacksaws import _state
 
@@ -746,15 +747,26 @@ def test_config_option_commands_and_credential_selector(
         _cli.console_main(["config", "reset", "naming.resources.role.prefix"]).code
         == "CONFIG_OPTION_RESET"
     )
-    selector = _configs.resolve_credential_selector(
+    data = _state.load_config()
+    data["accounts"]["Prod"] = {"id": "123456789012", "partition": "aws"}
+    data["targets"]["Prod"] = {
+        "source_account": "Prod",
+        "source_profile": "operator",
+        "source_location": "east",
+    }
+    selector = _credential_source.resolve(
         argparse.Namespace(
             profile=None, location="west", directory=str(tmp_path), target="+Prod"
-        )
+        ),
+        environ={},
+        config=data,
     )
-    assert selector.profile == "default"
-    assert selector.location == "west"
-    assert selector.directory == tmp_path.absolute()
-    assert selector.target == "+Prod"
+    # Explicit folder flags beat the target folder; the target supplies the profile.
+    assert selector.profile == "operator"
+    assert selector.profile_source == "target"
+    assert selector.config_file == tmp_path.absolute() / "config"
+    assert selector.config_file_source == "--directory"
+    assert selector.target == "Prod"
 
 
 def test_remote_dry_run_skips_automatic_local_recovery(
@@ -887,9 +899,10 @@ def test_target_credential_session_and_scoped_config_text(
         assert Path(os.environ["AWS_CONFIG_FILE"]) == source / "config"
         return sentinel
 
-    monkeypatch.setattr(_cli.boto3, "Session", session)
+    monkeypatch.setattr(_credential_source.boto3, "Session", session)
+    # Parser defaults are now None so the saved target supplies profile and folder.
     args = argparse.Namespace(
-        profile="default", location="default", directory=None, target="+Agent"
+        profile=None, location=None, directory=None, target="+Agent"
     )
     with _cli._selected_credential_session(args) as selected:
         assert selected is sentinel

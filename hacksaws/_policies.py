@@ -6,24 +6,41 @@ import fnmatch
 import json
 import re
 import tomllib
+from contextlib import contextmanager
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from typing import Any
 from urllib.parse import unquote
 
-import boto3
 import yaml
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
+from hacksaws import _credential_source
 from hacksaws import _state
 from hacksaws._configs import OperationalError
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 POLICY_ARN = re.compile(r"^arn:(aws|aws-us-gov|aws-cn):iam::(aws|\d{12}):policy/(.+)$")
 PATH_SUFFIXES = {".json", ".yaml", ".yml", ".toml"}
+
+
+@contextmanager
+def _resolution_session(profile: str | None, session: Any | None) -> Iterator[Any]:
+    """Yield the caller's session or one bound by the shared credential resolver."""
+    if session is not None:
+        yield session
+        return
+    source = _credential_source.resolve(SimpleNamespace(profile=profile))
+    with _credential_source.bound_session(source) as resolved:
+        yield resolved
 
 
 @dataclass(frozen=True)
@@ -381,11 +398,16 @@ def resolve(
     *,
     account_id: str,
     partition: str,
-    profile: str = "default",
+    profile: str | None = None,
     max_age: int | None = None,
     session: Any | None = None,
 ) -> ResolvedPolicy:
-    """Resolve ARN, file, stored, then remote policy name in strict order."""
+    """Resolve ARN, file, stored, then remote policy name in strict order.
+
+    Remote lookups use ``session`` when supplied; otherwise ``profile`` (or, when
+    it is ``None``, the shared resolver's environment/default-chain selection)
+    is resolved through :mod:`hacksaws._credential_source`.
+    """
     arn_match = POLICY_ARN.fullmatch(value)
     if arn_match:
         if arn_match.group(1) != partition:
@@ -493,7 +515,7 @@ def _fetch_aws_managed(
     *,
     account_id: str,
     partition: str,
-    profile: str,
+    profile: str | None,
     max_age: int | None,
     session: Any | None = None,
 ) -> ResolvedPolicy:
@@ -521,9 +543,10 @@ def _fetch_aws_managed(
             source_arn=arn,
         )
     try:
-        client = (session or boto3.Session(profile_name=profile)).client("iam")
-        metadata = client.get_policy(PolicyArn=arn)["Policy"]
-        document = _get_document(client, arn, metadata["DefaultVersionId"])
+        with _resolution_session(profile, session) as resolution_session:
+            client = resolution_session.client("iam")
+            metadata = client.get_policy(PolicyArn=arn)["Policy"]
+            document = _get_document(client, arn, metadata["DefaultVersionId"])
     except (
         BotoCoreError,
         ClientError,
@@ -547,7 +570,7 @@ def _resolve_remote_name(
     name: str,
     account_id: str,
     partition: str,
-    profile: str,
+    profile: str | None,
     max_age: int | None,
     *,
     session: Any | None = None,
@@ -586,7 +609,30 @@ def _resolve_remote_name(
             cached=True,
             source_arn=cached_arn,
         )
-    resolution_session = session or boto3.Session(profile_name=profile)
+    with _resolution_session(profile, session) as resolution_session:
+        return _resolve_live_remote_name(
+            name,
+            account_id,
+            partition,
+            profile,
+            max_age,
+            identity=identity,
+            resolution_session=resolution_session,
+            session=session,
+        )
+
+
+def _resolve_live_remote_name(
+    name: str,
+    account_id: str,
+    partition: str,
+    profile: str | None,
+    max_age: int | None,
+    *,
+    identity: str,
+    resolution_session: Any,
+    session: Any | None,
+) -> ResolvedPolicy:
     try:
         identity_response = resolution_session.client("sts").get_caller_identity()
         caller_account = str(identity_response["Account"])

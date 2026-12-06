@@ -432,7 +432,7 @@ def test_aws_login_logout_and_configuration_errors(tmp_path: Path) -> None:
             "SessionToken": "token",
         }
     }
-    with patch("hacksaws._aws.boto3.Session", return_value=session):
+    with patch("hacksaws._credential_source.boto3.Session", return_value=session):
         _aws.login(ctx)
     assert ctx.storage_path.exists()
     _aws.logout(ctx)
