@@ -211,15 +211,24 @@ class ProgressReporter:
 
 
 def print_message(
-    message: str,
+    message: str | Text,
     *,
     stream: object,
     options: OutputOptions,
     kind: str = "info",
 ) -> None:
-    """Print a single semantic message while retaining plain-text compatibility."""
+    """Print a single semantic message while retaining plain-text compatibility.
+
+    Pre-styled ``Text`` is printed with its own spans (for example diff colors)
+    instead of a single message-wide style.
+    """
     styles = {"success": "green", "warning": "yellow", "error": "bold red"}
-    console_for(options, stream=stream).print(Text(message, style=styles.get(kind, "")))
+    rendered = (
+        message
+        if isinstance(message, Text)
+        else Text(message, style=styles.get(kind, ""))
+    )
+    console_for(options, stream=stream).print(rendered)
 
 
 def compact_table(

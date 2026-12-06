@@ -59,6 +59,15 @@ Executed cleanup results use `cleaned`, `partial`, `blocked`, or
 `recovery-required`; the outer result code additionally distinguishes a safety
 refusal. See [cleanup.md](cleanup.md).
 
+Managed-policy plans carry `plan.changes.document` with `before`/`after`
+summaries (SHA-256, size, statement counts), `changed`, `diff`, and
+`cosmeticDifferencesIgnored`. `diff` is a list of plain (uncolored) unified-diff
+lines over the semantic, canonical-YAML form of the document, starting with the
+`---`/`+++` labels; it is empty when the documents are semantically equal and
+for delete or ownership-only plans. A `noop` plan with
+`cosmeticDifferencesIgnored: true` means the input differed only in ways IAM
+ignores. See [iam-policies.md](iam-policies.md).
+
 Dry runs on normal remote mutations perform remote reads and validation but
 create no journal and make no AWS or local mutation. They can therefore fail
 when credentials, account assertions, references, validation, or dependencies

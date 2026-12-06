@@ -24,6 +24,7 @@ from botocore.exceptions import ClientError
 from hacksaws import _credential_source
 from hacksaws import _state
 from hacksaws._configs import OperationalError
+from hacksaws._iam_policy_documents import PolicyYamlLoader
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -90,7 +91,7 @@ def parse_policy_bytes(raw: bytes, *, kind: str, source: str) -> dict[str, Any]:
         if kind == "json":
             value = json.loads(text)
         elif kind in {"yaml", "yml"}:
-            value = yaml.safe_load(text)
+            value = yaml.load(text, Loader=PolicyYamlLoader)  # noqa: S506
         elif kind == "toml":
             value = tomllib.loads(text)
         else:

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import difflib
 import fnmatch
 import json
 import os
@@ -32,6 +31,7 @@ import yaml
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 from rich.console import Console
+from rich.text import Text
 
 from hacksaws import _configs
 from hacksaws import _credential_source
@@ -80,6 +80,9 @@ from hacksaws._iam_policy_documents import PolicyInputError
 from hacksaws._iam_policy_documents import canonical_policy_json
 from hacksaws._iam_policy_documents import load_policy_input
 from hacksaws._iam_policy_documents import policy_digest
+from hacksaws._policy_diff import document_diff
+from hacksaws._policy_diff import render_diff
+from hacksaws._policy_diff import semantically_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -1906,13 +1909,18 @@ def _policy_step_data(step: OperationStep) -> dict[str, object]:
     }
 
 
+def _diff_label(name: str, version_id: str | None) -> str:
+    """Label one side of a document diff with its live default version."""
+    return f"{name} ({version_id}, default)" if version_id else name
+
+
 def _policy_plan_data(
     plan: PolicyChangePlan,
     context: IamCommandContext,
     diagnostics: list[dict[str, object]],
     warnings: list[str],
 ) -> dict[str, object]:
-    """Build the stable, document-free policy mutation review model."""
+    """Build the stable policy mutation review model with a semantic doc diff."""
     before = plan.before
     after = plan.after
     arn = (
@@ -1935,10 +1943,33 @@ def _policy_plan_data(
     after_document = after.document if after is not None else plan.document
     document_before = _document_summary(before_document)
     document_after = _document_summary(after_document)
+    before_label = (
+        _diff_label("current", before.default_version_id)
+        if before is not None and before_document is not None
+        else "absent"
+    )
+    after_label = (
+        f"target ({plan.rollback_version_id})"
+        if plan.rollback_version_id is not None
+        else "proposed"
+    )
     document_delta = {
         "before": document_before,
         "after": document_after,
         "changed": document_before["sha256"] != document_after["sha256"],
+        "diff": document_diff(
+            before_document,
+            after_document,
+            before_label=before_label,
+            after_label=after_label,
+        ),
+        "cosmeticDifferencesIgnored": plan.cosmetic_differences_ignored
+        or (
+            before_document is not None
+            and after_document is not None
+            and document_before["sha256"] != document_after["sha256"]
+            and semantically_equal(before_document, after_document)
+        ),
     }
     action = plan.operation.action.value
     risk = (
@@ -2043,6 +2074,8 @@ def _ownership_plan_data(
                 "before": _document_summary(None),
                 "after": _document_summary(None),
                 "changed": False,
+                "diff": [],
+                "cosmeticDifferencesIgnored": False,
             },
             "prunedVersion": None,
         },
@@ -2122,6 +2155,8 @@ def _policy_delete_plan_data(
                 "before": _document_summary(policy.document),
                 "after": _document_summary(None),
                 "changed": policy.document is not None,
+                "diff": [],
+                "cosmeticDifferencesIgnored": False,
             },
             "prunedVersion": None,
         },
@@ -2143,7 +2178,12 @@ def _short_hash(value: object) -> str:
 
 
 def _policy_plan_text(data: Mapping[str, object]) -> str:
-    """Render a compact policy mutation review without raw JSON or documents."""
+    """Render the plain-text policy review (see ``_policy_plan_rich``)."""
+    return _policy_plan_rich(data).plain
+
+
+def _policy_plan_rich(data: Mapping[str, object]) -> Text:
+    """Render a compact policy review with a colored semantic document diff."""
     identity = cast("Mapping[str, object]", data["verifiedIdentity"])
     resource = cast("Mapping[str, object]", data["resource"])
     changes = cast("Mapping[str, object]", data["changes"])
@@ -2174,6 +2214,17 @@ def _policy_plan_text(data: Mapping[str, object]) -> str:
             f"{after_doc.get('denyStatements', 0)} deny)"
         ),
     ]
+    diff = cast("list[str]", document.get("diff") or [])
+    if not diff and document.get("cosmeticDifferencesIgnored"):
+        lines.append("Document diff: none (cosmetic differences ignored)")
+    rendered = Text()
+    rendered.append(_output.safe_terminal_text(lines[0]), style="bold")
+    for line in lines[1:]:
+        rendered.append("\n" + _output.safe_terminal_text(line))
+    if diff:
+        rendered.append("\nDocument diff:\n")
+        rendered.append_text(render_diff(diff, indent="  "))
+    lines = []
     added = cast("Mapping[str, object]", tags["added"])
     removed = cast("Mapping[str, object]", tags["removed"])
     changed = cast("Mapping[str, Mapping[str, object]]", tags["changed"])
@@ -2217,7 +2268,9 @@ def _policy_plan_text(data: Mapping[str, object]) -> str:
         lines.extend(f"  - {item}" for item in warnings)
     lines.append(str(data["recovery"]))
     lines.append("No changes have been made.")
-    return "\n".join(_output.safe_terminal_text(line) for line in lines)
+    for line in lines:
+        rendered.append("\n" + _output.safe_terminal_text(line))
+    return rendered
 
 
 def _confirmation_unavailable() -> bool:
@@ -2276,71 +2329,6 @@ def _policy_success_text(
         )
     )
     return "\n".join(_output.safe_terminal_text(line) for line in lines)
-
-
-def _semantic_diff(
-    service: IamManagedPolicyService, plan: PolicyChangePlan
-) -> list[str]:
-    if plan.policy_arn is None or plan.operation.action not in {
-        ChangeAction.UPDATE,
-        ChangeAction.ROLLBACK,
-    }:
-        return []
-    current = service.get_policy(
-        plan.policy_arn.value,
-        include_document=True,
-        include_versions=False,
-        include_tags=False,
-    )
-    if current.document is None:
-        return []
-    before = json.dumps(current.document, indent=2, sort_keys=True).splitlines()
-    after = json.dumps(plan.document, indent=2, sort_keys=True).splitlines()
-    return list(
-        difflib.unified_diff(
-            before,
-            after,
-            fromfile=f"{current.default_version_id} (current)",
-            tofile="proposed",
-            lineterm="",
-        )
-    )
-
-
-def _change_preview(
-    plan: PolicyChangePlan,
-    context: IamCommandContext,
-    diagnostics: list[dict[str, object]],
-    warnings: list[str],
-    diff: list[str],
-) -> dict[str, object]:
-    arn = (
-        plan.policy_arn.value
-        if plan.policy_arn is not None
-        else (
-            f"arn:{context.partition}:iam::{context.account_id}:policy"
-            f"{plan.path}{plan.name}"
-        )
-    )
-    minified = canonical_policy_json(plan.document)
-    return {
-        "classification": (
-            "no-change" if plan.operation.action is ChangeAction.NOOP else "planned"
-        ),
-        "action": plan.operation.action.value,
-        "accountId": context.account_id,
-        "callerArn": getattr(context, "arn", None),
-        "name": plan.name,
-        "path": plan.path,
-        "arn": arn,
-        "documentSha256": policy_digest(plan.document),
-        "minifiedBytes": len(minified.encode("utf-8")),
-        "tags": {tag.key: tag.value for tag in plan.tags},
-        "validation": diagnostics,
-        "warnings": warnings,
-        "diff": diff,
-        "prunedVersion": plan.prune_version_id,
-    }
 
 
 def _change_states(
@@ -2480,7 +2468,8 @@ def _execute_plan(
     ]
     warnings.extend(plan.operation.warnings)
     preview = _policy_plan_data(plan, context, diagnostics, warnings)
-    review = _policy_plan_text(preview)
+    styled_review = _policy_plan_rich(preview)
+    review = styled_review.plain
     if not plan.validation.valid:
         return _configs.Result(
             "IAM_POLICY_VALIDATION_FAILED",
@@ -2488,6 +2477,7 @@ def _execute_plan(
             _configs.EXIT_POLICY,
             "stderr",
             {"plan": preview, "result": {"classification": "blocked"}},
+            rich_message=styled_review,
         )
     if bool(getattr(args, "dry_run", False)):
         return _configs.Result(
@@ -2501,6 +2491,7 @@ def _execute_plan(
                     "changed": False,
                 },
             },
+            rich_message=Text.assemble(("DRY RUN\n", "bold"), styled_review),
         )
     if plan.operation.action is not ChangeAction.NOOP and not bool(
         getattr(args, "yes", False)
@@ -2515,12 +2506,15 @@ def _execute_plan(
                     "plan": preview,
                     "result": {"classification": "confirmation-required"},
                 },
+                rich_message=styled_review
+                + "\nConfirmation required: rerun with --yes.",
             )
-        answer = input(
-            _credential_source.confirmation_header()
-            + review
-            + "\n\nType exactly 'yes' to apply this plan:\n> "
-        ).strip()
+        console = _output.console_for(_configs.output_options(), stream=sys.stdout)
+        header = _credential_source.confirmation_header()
+        if header:
+            console.print(Text(header), end="")
+        console.print(styled_review)
+        answer = input("\nType exactly 'yes' to apply this plan:\n> ").strip()
         if answer.casefold() != "yes":
             return _configs.Result(
                 "IAM_POLICY_CANCELLED",
@@ -2622,9 +2616,9 @@ def _create(
                 _configs.EXIT_POLICY,
             )
         desired_tags = reconcile_owned_tags(target, tags)
-        same_document = target.document is not None and policy_digest(
-            target.document
-        ) == policy_digest(loaded.document)
+        same_document = target.document is not None and semantically_equal(
+            target.document, loaded.document
+        )
         same_tags = tuple(sorted((tag.key, tag.value) for tag in target.tags)) == tuple(
             sorted((tag.key, tag.value) for tag in desired_tags)
         )
@@ -2674,12 +2668,16 @@ def _create(
         )
     result = _execute_plan(service, plan, args, context)
     if naming_warnings and result.exit_code == _configs.EXIT_OK:
+        suffix = "\n" + "\n".join(f"Warning: {item}" for item in naming_warnings)
         return _configs.Result(
             result.code,
-            result.message
-            + "\n"
-            + "\n".join(f"Warning: {item}" for item in naming_warnings),
+            result.message + suffix,
             data=result.data,
+            rich_message=(
+                result.rich_message + suffix
+                if result.rich_message is not None
+                else None
+            ),
         )
     return result
 

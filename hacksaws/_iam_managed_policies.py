@@ -24,6 +24,7 @@ from hacksaws._iam_policy_documents import JsonValue
 from hacksaws._iam_policy_documents import canonical_policy_json
 from hacksaws._iam_policy_documents import decode_iam_document
 from hacksaws._iam_policy_documents import policy_digest
+from hacksaws._policy_diff import semantically_equal
 
 DEFAULT_PATH = "/hacksaws/"
 AWS_ACCOUNT = "aws"
@@ -565,6 +566,7 @@ class PolicyChangePlan:
     validation: ValidationReport = ValidationReport()
     before: PlannedPolicyState | None = None
     after: PlannedPolicyState | None = None
+    cosmetic_differences_ignored: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1561,6 +1563,22 @@ class IamManagedPolicyService:
             ),
         )
 
+    @staticmethod
+    def _semantic_document_change(
+        current: dict[str, JsonValue],
+        desired: dict[str, JsonValue],
+    ) -> tuple[dict[str, JsonValue], bool, bool]:
+        """Return the document to plan, whether it changed, and cosmetic drift.
+
+        Concurrency digests keep hashing the raw live document so in-flight
+        journals stay valid; only the publish decision is semantic. Nothing is
+        published for a cosmetic rewrite, so the plan (and any tag-only
+        read-back verification) then targets the live document.
+        """
+        if semantically_equal(current, desired):
+            return current, False, policy_digest(current) != policy_digest(desired)
+        return desired, True, False
+
     def plan_publish(
         self,
         reference: str,
@@ -1589,12 +1607,14 @@ class IamManagedPolicyService:
             message = "Current managed policy document was not loaded."
             raise PolicyServiceError(message)
         current_digest = policy_digest(current.document)
-        document_changed = current_digest != policy_digest(document)
+        document, document_changed, cosmetic = self._semantic_document_change(
+            current.document, document
+        )
         current_tag_digest = self._tag_digest(current.tags)
         tags_changed = current_tag_digest != self._tag_digest(desired_tags)
         before = self._record_state(current)
         after = replace(before, document=document, tags=desired_tags)
-        if current_digest == policy_digest(document) and not tags_changed:
+        if not document_changed and not tags_changed:
             operation = _operation_plan(
                 ChangeAction.NOOP,
                 f"Policy {current.arn.value} is semantically unchanged.",
@@ -1614,6 +1634,7 @@ class IamManagedPolicyService:
                 validation=report,
                 before=before,
                 after=after,
+                cosmetic_differences_ignored=cosmetic,
             )
 
         prune_id: str | None = None
@@ -1768,6 +1789,7 @@ class IamManagedPolicyService:
             validation=report,
             before=before,
             after=after,
+            cosmetic_differences_ignored=cosmetic,
         )
 
     def plan_rollback(

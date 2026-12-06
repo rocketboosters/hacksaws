@@ -39,6 +39,14 @@ Hacksaws tags created/adopted resources, uses immutable AWS resource IDs in
 recovery checks, detects drift before mutation, and refuses destructive action
 when ownership cannot be proven.
 
+Managed-policy plans (create, update, edit, rollback, and `create --replace`)
+show a semantic diff of the policy document so the reviewer approves the exact
+permission change, in both the human plan and the JSON/`--dry-run` envelope.
+Policy documents describe permissions rather than secrets, but treat plan output
+with the same care as the policy file itself. Tag values remain non-reversible
+summaries, plan diffs are never written to command history, and recovery
+journals keep only the credential-free state needed to resume or compensate.
+
 Logout never preserves intermediate authenticated credentials. It edits only the
 managed profile section using fingerprints and leaves unrelated file data
 untouched.

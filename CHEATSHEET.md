@@ -589,6 +589,13 @@ unambiguous order, with `--policy` and `--file` available to resolve ambiguity.
 Role `inline-policy put` and `trust set` follow the same rule. Ambiguous or
 missing inputs fail before AWS credential discovery.
 
+Managed-policy create, update, edit, rollback, and `create --replace` plans show
+a semantic unified diff of the policy document (`--- current (vN, default)` /
+`+++ proposed`), also returned as `plan.changes.document.diff` in JSON. Key
+order, scalar-vs-list, duplicate or reordered actions/resources/principals, and
+action service-prefix case are ignored; a cosmetic-only edit is `NO CHANGE`.
+Command history never records documents or plan diffs.
+
 `POLICY` accepts the adapter's account- and partition-safe ARN/name resolution.
 AWS-managed policies may be inspected, exported, validated, and checked, but
 cannot be created, updated, tagged, adopted, released, rolled back, or deleted.

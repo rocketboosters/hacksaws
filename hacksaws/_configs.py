@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from hacksaws import _credential_source
 
+    from rich.text import Text
+
 ContainerEngine = Literal["docker", "podman"]
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -210,6 +212,9 @@ class Result:
     details: object | None = None
     repairs: object | None = None
     kind: Literal["info", "success", "warning", "error"] | None = None
+    # Optional pre-styled human rendering of ``message`` (for example a plan
+    # with a colored diff). JSON envelopes always use the plain ``message``.
+    rich_message: Text | None = None
 
     def echo(self) -> Result:
         """Write the result message to its intended output stream."""
@@ -236,7 +241,10 @@ class Result:
         elif self.message:
             kind = self.kind or ("error" if self.stream == "stderr" else "success")
             _output.print_message(
-                self.message, stream=output, options=_output_options[0], kind=kind
+                self.rich_message if self.rich_message is not None else self.message,
+                stream=output,
+                options=_output_options[0],
+                kind=kind,
             )
         return self
 

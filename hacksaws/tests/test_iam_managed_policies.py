@@ -2237,3 +2237,87 @@ def test_policy_recovery_prunes_capacity_and_validates_snapshot_shapes() -> None
         policy_cli._state_versions({"versions": "not-a-list"})
     with pytest.raises(_configs.OperationalError, match="tags are invalid"):
         policy_cli._state_tags({"tags": [{"Value": "missing-key"}]})
+
+
+COSMETIC: dict[str, documents.JsonValue] = {
+    "Statement": [
+        {
+            "Resource": ["*", "*"],
+            "Effect": "Allow",
+            "Action": ["LOGS:GetLogEvents"],
+        }
+    ],
+    "Version": "2012-10-17",
+}
+
+
+def test_publish_treats_cosmetic_rewrite_as_noop_without_changing_digests() -> None:
+    iam = StatefulIam()
+    service = make_service(iam)
+    plan = service.plan_publish(ARN, COSMETIC, include_aws_validation=False)
+
+    assert plan.operation.action is managed.ChangeAction.NOOP
+    assert plan.cosmetic_differences_ignored is True
+    # The plan targets the live document; concurrency digests stay raw.
+    assert plan.document == POLICY
+    assert plan.expected_digest == documents.policy_digest(POLICY)
+    assert plan.expected_digest != documents.policy_digest(COSMETIC)
+    assert service.execute_change(plan).action is managed.ChangeAction.NOOP
+    assert "CreatePolicyVersion" not in iam.calls
+
+    exact = service.plan_publish(ARN, POLICY, include_aws_validation=False)
+    assert exact.operation.action is managed.ChangeAction.NOOP
+    assert exact.cosmetic_differences_ignored is False
+
+
+def test_publish_cosmetic_rewrite_with_tag_change_only_reconciles_tags() -> None:
+    iam = StatefulIam()
+    iam.tags.update(
+        {
+            "hacksaws:created-by": f"arn:aws:iam::{ACCOUNT}:user/tester",
+            "hacksaws:created-at": NOW.isoformat(),
+            "hacksaws:ownership-origin": "created",
+        }
+    )
+    service = make_service(iam)
+    current = service.get_policy(ARN)
+    desired = service.reconciled_owned_tags(current, (managed.Tag("Team", "ai"),))
+    plan = service.plan_publish(
+        ARN, COSMETIC, include_aws_validation=False, planned_tags=desired
+    )
+
+    assert plan.operation.action is managed.ChangeAction.UPDATE
+    assert [step.operation for step in plan.operation.steps] == ["TagPolicy"]
+    assert plan.cosmetic_differences_ignored is True
+    assert plan.document == POLICY
+    assert plan.after is not None
+    assert plan.after.document == POLICY
+    service.execute_change(plan)
+    assert iam.default == "v1"
+    assert "CreatePolicyVersion" not in iam.calls
+
+
+def test_publish_semantic_change_publishes_raw_desired_document() -> None:
+    iam = StatefulIam()
+    service = make_service(iam)
+    desired: dict[str, documents.JsonValue] = {
+        "Statement": [
+            {
+                "Resource": ["*", "*"],
+                "Effect": "Allow",
+                "Action": "logs:FilterLogEvents",
+            }
+        ],
+        "Version": "2012-10-17",
+    }
+    plan = service.plan_publish(ARN, desired, include_aws_validation=False)
+
+    assert plan.operation.action is managed.ChangeAction.UPDATE
+    assert plan.cosmetic_differences_ignored is False
+    assert plan.document == desired
+    publish = next(
+        step for step in plan.operation.steps if step.operation == "CreatePolicyVersion"
+    )
+    assert publish.parameters["PolicyDocument"] == documents.canonical_policy_json(
+        desired
+    )

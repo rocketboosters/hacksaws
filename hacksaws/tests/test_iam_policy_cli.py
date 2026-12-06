@@ -1032,7 +1032,7 @@ def test_policy_dry_run_returns_plan_without_confirmation_or_journal() -> None:
     assert fake.execute_change.call_count == 0
 
 
-def test_policy_plan_has_exact_deltas_without_documents_or_parameters() -> None:
+def test_policy_plan_has_exact_deltas_and_semantic_diff_without_parameters() -> None:
     before_record = record()
     raw_tag_values = (
         "TAG-CANARY-BEFORE",
@@ -1090,8 +1090,17 @@ def test_policy_plan_has_exact_deltas_without_documents_or_parameters() -> None:
 
     data = cli._policy_plan_data(plan, context(), [], [])
     encoded = json.dumps(data)
-    assert "private-agent-log" not in encoded
+    # Plans now review the semantic document diff, but raw request parameters
+    # (and anything smuggled into them) still never reach the review model.
     assert "must-not-leak" not in encoded
+    assert "PolicyDocument" not in encoded
+    diff = data["changes"]["document"]["diff"]
+    assert diff[:2] == ["--- current (v1, default)", "+++ proposed"]
+    assert "+  - logs:FilterLogEvents" in diff
+    assert "-  - '*'" in diff
+    assert "+  - arn:aws:logs:*:*:log-group:private-agent-log" in diff
+    assert "   Resource:" in diff
+    assert data["changes"]["document"]["cosmeticDifferencesIgnored"] is False
     changed_tag = data["changes"]["tags"]["changed"]["environment"]
     assert changed_tag["before"].startswith("sha256:")
     assert changed_tag["after"].startswith("sha256:")
@@ -1108,6 +1117,10 @@ def test_policy_plan_has_exact_deltas_without_documents_or_parameters() -> None:
     ]
     review = cli._policy_plan_text(data)
     assert review.endswith("No changes have been made.")
+    assert "Document diff:\n  --- current (v1, default)\n  +++ proposed\n" in review
+    styled = cli._policy_plan_rich(data)
+    assert styled.plain == review
+    assert {span.style for span in styled.spans} >= {"bold", "green", "red", "cyan"}
     assert "environment: sha256:" in review
     assert all(value not in review for value in raw_tag_values)
 
@@ -1775,7 +1788,6 @@ def test_update_and_rollback_states_capture_complete_compensation() -> None:
         "default": True,
         "document": {"Version": "2012-10-17", "Statement": []},
     }
-    assert cli._semantic_diff(fake, update)
 
     versions = (
         current.versions[0],
@@ -1973,7 +1985,10 @@ def test_policy_adapter_fail_closed_helper_branches(
         None,
         (),
     )
-    assert cli._semantic_diff(service(), create_plan) == []
+    create_data = cli._policy_plan_data(create_plan, context(), [], [])
+    create_diff = create_data["changes"]["document"]["diff"]
+    assert create_diff[:2] == ["--- absent", "+++ proposed"]
+    assert all(line.startswith(("+", "@@")) for line in create_diff[2:])
     with pytest.raises(ValueError, match="requires POLICY FILE"):
         cli._loaded_update(
             argparse.Namespace(from_stored=None, policy_or_file=None, file=None)

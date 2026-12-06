@@ -85,8 +85,25 @@ class LoadedPolicyInput:
         return policy_digest(self.document)
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys."""
+_TIMESTAMP_TAG = "tag:yaml.org,2002:timestamp"
+
+
+class PolicyYamlLoader(yaml.SafeLoader):
+    """Safe YAML loader that never resolves implicit timestamps.
+
+    IAM documents are JSON: an unquoted ``Version: 2012-10-17`` or a Condition
+    date must load as the exact string written, not a ``datetime.date``.
+    """
+
+
+PolicyYamlLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag != _TIMESTAMP_TAG]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+class _UniqueKeyLoader(PolicyYamlLoader):
+    """Timestamp-free safe YAML loader that rejects duplicate mapping keys."""
 
 
 def _construct_unique_mapping(
