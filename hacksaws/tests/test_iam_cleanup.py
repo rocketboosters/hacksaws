@@ -163,6 +163,7 @@ class SummaryPolicyService:
         self.values = {item.arn.value: item for item in values}
         self.dependencies = dependencies or managed.PolicyDependencies()
         self.list_calls: list[tuple[managed.PolicyScope, str | None, bool]] = []
+        self.tag_calls: list[str] = []
         self.summary_calls: list[str] = []
         self.detail_calls: list[str] = []
         self.dependency_calls: list[str] = []
@@ -178,6 +179,12 @@ class SummaryPolicyService:
         return tuple(
             replace(item, tags=()) for item in reversed(tuple(self.values.values()))
         )
+
+    def with_tags(
+        self, record: managed.ManagedPolicyRecord
+    ) -> managed.ManagedPolicyRecord:
+        self.tag_calls.append(record.arn.value)
+        return self.values[record.arn.value]
 
     def get_policy_summary(
         self, record: managed.ManagedPolicyRecord
@@ -399,11 +406,12 @@ def test_summary_inventory_has_bounded_call_budget_and_stable_output() -> None:
         cleanup.InventoryQuery(), progress=events.append
     )
 
-    assert role_reads.list_calls == [roles.DEFAULT_ROLE_PATH]
+    assert role_reads.list_calls == ["/"]
     assert sorted(role_reads.summary_calls) == ["Alpha", "Zulu"]
-    assert policy_reads.list_calls == [
-        (managed.PolicyScope.LOCAL, managed.DEFAULT_PATH, False)
-    ]
+    assert policy_reads.list_calls == [(managed.PolicyScope.LOCAL, None, False)]
+    assert sorted(policy_reads.tag_calls) == sorted(
+        item.arn.value for item in policy_values
+    )
     assert sorted(policy_reads.summary_calls) == sorted(
         item.arn.value for item in policy_values
     )
@@ -425,7 +433,7 @@ def test_summary_inventory_has_bounded_call_budget_and_stable_output() -> None:
         cleanup.InventoryPhase.OWNERSHIP,
         cleanup.InventoryPhase.FILTER,
     ]
-    assert events[0].message == "Discovering canonical IAM roles and policies."
+    assert events[0].message == "Discovering Hacksaws-managed IAM roles and policies."
     assert events[1].candidates == 4
     assert (events[2].completed, events[2].total) == (0, 4)
     assert (events[3].inspected, events[3].owned) == (4, 4)

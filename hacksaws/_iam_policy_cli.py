@@ -260,12 +260,34 @@ def register(parser: argparse.ArgumentParser) -> None:
     _tag_options(create)
     _selectors(create, mutation=True)
 
-    listing = actions.add_parser("list", help="List managed policies.")
-    listing.add_argument("patterns", nargs="*")
+    listing = actions.add_parser(
+        "list",
+        help="List Hacksaws-managed policies (use --all for every policy).",
+        description=(
+            "List Hacksaws-owned customer-managed policies by default. Ownership "
+            "is verified from live tags, so adopted policies outside the "
+            "configured IAM path are included."
+        ),
+    )
+    listing.add_argument(
+        "patterns",
+        nargs="*",
+        help="Case-insensitive fnmatch patterns matched against names and ARNs.",
+    )
     scope = listing.add_mutually_exclusive_group()
-    scope.add_argument("--custom", action="store_true")
-    scope.add_argument("--aws", action="store_true")
-    scope.add_argument("--all", action="store_true")
+    scope.add_argument(
+        "--custom",
+        action="store_true",
+        help="List every customer-managed policy, owned or not.",
+    )
+    scope.add_argument(
+        "--aws", action="store_true", help="List AWS-managed policies only."
+    )
+    scope.add_argument(
+        "--all",
+        action="store_true",
+        help="List every AWS-managed and customer-managed policy.",
+    )
     width = listing.add_mutually_exclusive_group()
     width.add_argument("--compact", action="store_true")
     width.add_argument("--wide", action="store_true")
@@ -2660,22 +2682,33 @@ def _create(
     return result
 
 
+MANAGED_POLICY_HINT = (
+    "Showing hacksaws-managed policies. Use --all to include everything.\n"
+    "(--custom for all customer-managed, --aws for AWS-managed)."
+)
+
+
 def _list(
     args: argparse.Namespace, service: IamManagedPolicyService
 ) -> _configs.Result:
+    managed_only = not (args.custom or args.aws or args.all)
     scope = (
-        PolicyScope.LOCAL
-        if args.custom
-        else PolicyScope.AWS
+        PolicyScope.AWS
         if args.aws
         else PolicyScope.ALL
+        if args.all
+        else PolicyScope.LOCAL
     )
+    # ListPolicies never returns tags, and adopted policies keep their original
+    # path, so the managed view reads tags for every customer-managed policy
+    # rather than trusting the configured path prefix.
     policies = service.list_policies(scope=scope, include_tags=True)
     patterns = args.patterns or ["*"]
     policies = tuple(
         item
         for item in policies
-        if any(
+        if (not managed_only or item.owned)
+        and any(
             fnmatch.fnmatchcase(item.name.casefold(), pattern.casefold())
             or fnmatch.fnmatchcase(item.arn.value.casefold(), pattern.casefold())
             for pattern in patterns
@@ -2711,14 +2744,16 @@ def _list(
         legend.append(("H", "Hacksaws-owned"))
     data = {
         "scope": scope.value,
+        "managedOnly": managed_only,
         "patterns": patterns,
         "policies": [_record_data(item) for item in policies],
         "view": "wide" if wide else "compact",
         "legend": dict(legend),
     }
-    return _configs.Result(
-        "IAM_POLICY_LIST", _table(columns, rows, legend=legend), data=data
-    )
+    text = _table(columns, rows, legend=legend)
+    if managed_only:
+        text += f"\n{MANAGED_POLICY_HINT}"
+    return _configs.Result("IAM_POLICY_LIST", text, data=data)
 
 
 def _record_data(item: ManagedPolicyRecord) -> dict[str, object]:

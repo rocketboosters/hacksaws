@@ -1351,6 +1351,13 @@ class IamManagedPolicyService:
             marker = _string(response.get("Marker"), label="Marker")
         return replace(record, tags=tuple(tags))
 
+    def with_tags(self, record: ManagedPolicyRecord) -> ManagedPolicyRecord:
+        """Attach live tags to a listed record without re-reading its metadata."""
+        self._assert_arn_target(record.arn)
+        if record.arn.kind is not PolicyKind.CUSTOMER_MANAGED:
+            return record
+        return self._with_tags(record)
+
     def get_policy_summary(self, record: ManagedPolicyRecord) -> ManagedPolicyRecord:
         """Revalidate live identity and tags without documents or dependencies."""
         self._assert_arn_target(record.arn)

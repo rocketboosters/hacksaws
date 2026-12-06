@@ -609,9 +609,12 @@ class CleanupService:
         discover_policies = not selected_types or bool(
             selected_types & {ResourceType.POLICY, ResourceType.GROUP_GRANT}
         )
-        role_path = "/" if query.all_account else roles.DEFAULT_ROLE_PATH
-        policy_path = None if query.all_account else policies.DEFAULT_PATH
-        scope_label = "account-wide" if query.all_account else "canonical"
+        # Ownership is decided only by live tags, and owned resources can live
+        # outside the canonical /hacksaws/ path (adoption keeps the original
+        # path; --path and iam.path can differ). Discovery is therefore always
+        # account-wide; the managed view only narrows what is validated/shown.
+        owned_view = query.owned_only and not query.all_account
+        scope_label = "Hacksaws-managed" if owned_view else "account-wide"
         resource_label = (
             "roles and policies"
             if discover_roles and discover_policies
@@ -631,7 +634,7 @@ class CleanupService:
             role_future = (
                 executor.submit(
                     self._inventory_read,
-                    lambda: self.role_service.list_roles(path_prefix=role_path),
+                    lambda: self.role_service.list_roles(path_prefix="/"),
                 )
                 if discover_roles
                 else None
@@ -641,7 +644,7 @@ class CleanupService:
                     self._inventory_read,
                     lambda: self.policy_service.list_policies(
                         scope=policies.PolicyScope.LOCAL,
-                        path_prefix=policy_path,
+                        path_prefix=None,
                         include_tags=False,
                     ),
                 )
@@ -683,54 +686,70 @@ class CleanupService:
             total=len(candidates),
         )
 
+        def validate_role(
+            role_summary: roles.RoleSnapshot,
+        ) -> tuple[InventoryItem | None, str | None]:
+            role = cast(
+                "roles.RoleSnapshot",
+                self._inventory_read(
+                    lambda: self.role_service.get_role_summary(role_summary.name)
+                ),
+            )
+            if role.arn != role_summary.arn or (
+                role_summary.role_id and role.role_id != role_summary.role_id
+            ):
+                return None, (
+                    f"Role identity changed while reading {role_summary.name}; "
+                    "the candidate was omitted."
+                )
+            expected_arn = (
+                f"arn:{self.context.partition}:iam::{self.context.account_id}:role/"
+            )
+            if not role.arn.startswith(expected_arn):
+                return None, (
+                    f"Role {role_summary.name} does not match the verified "
+                    "AWS account and partition; the candidate was omitted."
+                )
+            return self._role_item(role, details=False), None
+
+        def validate_policy(
+            policy_summary: policies.ManagedPolicyRecord,
+        ) -> tuple[InventoryItem | None, str | None]:
+            if owned_view:
+                # One ListPolicyTags call rules out unowned policies before the
+                # metadata revalidation read.
+                tagged = cast(
+                    "policies.ManagedPolicyRecord",
+                    self._inventory_read(
+                        lambda: self.policy_service.with_tags(policy_summary)
+                    ),
+                )
+                if not tagged.owned:
+                    return None, None
+            policy = cast(
+                "policies.ManagedPolicyRecord",
+                self._inventory_read(
+                    lambda: self.policy_service.get_policy_summary(policy_summary)
+                ),
+            )
+            if (
+                policy.arn.value != policy_summary.arn.value
+                or policy.policy_id != policy_summary.policy_id
+            ):
+                return None, (
+                    f"Policy identity changed while reading {policy_summary.name}; "
+                    "the candidate was omitted."
+                )
+            return self._policy_item(policy, details=False), None
+
         def validate(
             candidate: tuple[str, object],
         ) -> tuple[InventoryItem | None, str | None]:
             kind, summary = candidate
             try:
                 if kind == "role":
-                    role_summary = cast("roles.RoleSnapshot", summary)
-                    role = cast(
-                        "roles.RoleSnapshot",
-                        self._inventory_read(
-                            lambda: self.role_service.get_role_summary(
-                                role_summary.name
-                            )
-                        ),
-                    )
-                    if role.arn != role_summary.arn or (
-                        role_summary.role_id and role.role_id != role_summary.role_id
-                    ):
-                        return None, (
-                            f"Role identity changed while reading {role_summary.name}; "
-                            "the candidate was omitted."
-                        )
-                    expected_arn = (
-                        f"arn:{self.context.partition}:iam::"
-                        f"{self.context.account_id}:role/"
-                    )
-                    if not role.arn.startswith(expected_arn):
-                        return None, (
-                            f"Role {role_summary.name} does not match the verified "
-                            "AWS account and partition; the candidate was omitted."
-                        )
-                    return self._role_item(role, details=False), None
-                policy_summary = cast("policies.ManagedPolicyRecord", summary)
-                policy = cast(
-                    "policies.ManagedPolicyRecord",
-                    self._inventory_read(
-                        lambda: self.policy_service.get_policy_summary(policy_summary)
-                    ),
-                )
-                if (
-                    policy.arn.value != policy_summary.arn.value
-                    or policy.policy_id != policy_summary.policy_id
-                ):
-                    return None, (
-                        f"Policy identity changed while reading {policy_summary.name}; "
-                        "the candidate was omitted."
-                    )
-                return self._policy_item(policy, details=False), None
+                    return validate_role(cast("roles.RoleSnapshot", summary))
+                return validate_policy(cast("policies.ManagedPolicyRecord", summary))
             except (BotoCoreError, ClientError, policies.PolicyServiceError) as error:
                 name = getattr(summary, "name", "unknown")
                 return None, (

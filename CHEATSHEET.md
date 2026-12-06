@@ -392,7 +392,7 @@ the environment; see [Credential resolution](#credential-resolution).
 ```shell
 hacksaws iam list [PATTERN]... [--roles] [--policies] [--group-grants] \
   [--created] [--adopted] [--smoke] [--smoke-run RUN_ID] [--compact|--wide] \
-  [--all-account] [--details] [--progress|--no-progress]
+  [--all|--all-account] [--details] [--progress|--no-progress]
 
 hacksaws cleanup PATTERN... [--roles] [--policies] [--group-grants] \
   [--created] [--adopted] [--cascade] [--remove-boundaries] \
@@ -408,18 +408,23 @@ flags means created and adopted resources. Smoke selectors further narrow
 matches. Cleanup orders group grants, roles, then policies; blocked/transient
 work does not prevent independent resources from being attempted.
 
-Inventory verifies live ownership tags within the canonical `/hacksaws/` paths
-by default. That fast scope can miss adopted resources elsewhere, custom or
-changed paths, and untagged legacy resources. `--all-account` performs the
-comprehensive supported-resource scan and includes resources Hacksaws does not
-own; untagged legacy resources still cannot be classified as Hacksaws-owned.
-Explicit `--created` or `--adopted` filters still narrow an all-account scan.
+Inventory shows only Hacksaws-managed resources by default: roles and policies
+whose live ownership tags classify as current or legacy Hacksaws ownership, at
+any IAM path. Adopted resources keep their original path, and `--path` or
+`iam.path` can place created resources elsewhere, so discovery always covers the
+whole account and verifies tags on every matching candidate; patterns narrow
+that candidate set before any per-resource read. `--all` (alias `--all-account`)
+also includes resources Hacksaws does not own; untagged legacy resources still
+cannot be classified as Hacksaws-owned. Explicit `--created` or `--adopted`
+filters still narrow an `--all` scan. The managed view ends with
+`Showing hacksaws-managed resources. Use --all to include everything.`
 `--details` performs the additional dependency lookups; `--wide` only changes
 presentation. Progress is delayed and written to stderr for human terminals.
 `--progress` forces plain stderr milestones, `--no-progress` suppresses them,
 and JSON mode always remains quiet until its single envelope. Summary JSON
 reports `detailsComplete: false` and omits dependency fields unless `--details`
-is selected. `scope` identifies `canonical` or `all-account`, while
+is selected. `managedOnly` is `true` for the default managed view, and `scope`
+remains `canonical` for that view or `all-account` with `--all`, while
 `inventoryComplete: false` means warnings describe candidates that were omitted.
 
 Cleanup exit codes: `0` complete/executable plan, `1` input/auth/planning
@@ -567,6 +572,17 @@ hacksaws iam policy adopt POLICY [--tag KEY=VALUE]... [selectors] [--dry-run] [-
 hacksaws iam policy release POLICY [selectors] [--dry-run] [--yes]
 ```
 
+`iam policy list` shows Hacksaws-owned customer-managed policies by default,
+including adopted policies outside the configured IAM path; ownership comes from
+live tags read for each customer-managed policy. `--custom` lists every
+customer-managed policy, `--aws` lists AWS-managed policies, and `--all` lists
+both; the scope flags are mutually exclusive. The default view ends with:
+
+```text
+Showing hacksaws-managed policies. Use --all to include everything.
+(--custom for all customer-managed, --aws for AWS-managed).
+```
+
 Policy create accepts `NAME FILE` or `FILE NAME`; `--name` and `--file` are the
 explicit forms. Policy update similarly accepts `POLICY FILE` in either
 unambiguous order, with `--policy` and `--file` available to resolve ambiguity.
@@ -681,6 +697,24 @@ state for durable reconciliation, and are rerunnable. Group trust uses the
 distinct `HacksawsGroupAccount` statement and preserves unrelated account-root
 trust. Group revoke retains that owned statement only while another exact, live,
 attached group aggregate still references the role.
+
+`iam role list` shows every Hacksaws-owned role by default, including adopted
+roles outside `/hacksaws/`. Roles whose trust does not name the caller are
+flagged `D` (caller not trusted, cannot assume) rather than hidden. Ownership
+uses the shared tag classifier, so partial or conflicting `hacksaws:` tags do
+not count as owned. The default reads one tag-bearing `GetRole` per matching
+role and fully hydrates only the roles it lists. `--all` lists every role,
+`--custom` lists customer roles Hacksaws does not own, and `--service` lists
+service-linked roles. The default view ends with
+`Showing hacksaws-managed roles. Use --all to include everything.`
+
+| Flag | Meaning                                             |
+| ---- | --------------------------------------------------- |
+| `O`  | Hacksaws-owned (current or legacy ownership tags)   |
+| `A`  | potentially assumable                               |
+| `?`  | assumability indeterminate (conditions, SCPs, etc.) |
+| `D`  | caller not trusted (cannot assume)                  |
+| `S`  | service-linked                                      |
 
 For `iam role list --probe`, `denied` means STS explicitly rejected
 authorization. Network, throttling, expired-credential, and other operational

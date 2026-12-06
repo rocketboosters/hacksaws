@@ -326,6 +326,87 @@ def test_list_uses_scope_patterns_and_dynamic_legend(
     fake.list_policies.assert_called_once_with(scope=PolicyScope.ALL, include_tags=True)
 
 
+def _listing_records() -> tuple[ManagedPolicyRecord, ...]:
+    owned = record()
+    adopted_elsewhere = replace(
+        record(),
+        arn=ManagedPolicyArn.parse(f"arn:aws:iam::{ACCOUNT}:policy/legacy/LegacyRead"),
+        name="LegacyRead",
+        path="/legacy/",
+    )
+    unsafe = replace(
+        record(),
+        arn=ManagedPolicyArn.parse(f"arn:aws:iam::{ACCOUNT}:policy/hacksaws/Unsafe"),
+        name="Unsafe",
+        tags=(Tag("hacksaws:managed-by", "hacksaws"),),
+    )
+    unowned = replace(
+        record(owned=False),
+        arn=ManagedPolicyArn.parse(f"arn:aws:iam::{ACCOUNT}:policy/TeamRead"),
+        name="TeamRead",
+        path="/",
+    )
+    return (owned, adopted_elsewhere, unsafe, unowned, record(aws=True))
+
+
+@pytest.mark.parametrize(
+    ("flags", "scope", "expected", "managed_only"),
+    [
+        ([], PolicyScope.LOCAL, ["AgentRead", "LegacyRead"], True),
+        (
+            ["--custom"],
+            PolicyScope.LOCAL,
+            ["AgentRead", "LegacyRead", "Unsafe", "TeamRead"],
+            False,
+        ),
+        (["--aws"], PolicyScope.AWS, ["ReadOnlyAccess"], False),
+        (
+            ["--all"],
+            PolicyScope.ALL,
+            ["AgentRead", "LegacyRead", "Unsafe", "TeamRead", "ReadOnlyAccess"],
+            False,
+        ),
+    ],
+)
+def test_list_defaults_to_owned_policies_with_scope_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    scope: PolicyScope,
+    expected: list[str],
+    managed_only: bool,
+) -> None:
+    listed = _listing_records()
+    fake = service()
+    kinds = {
+        PolicyScope.LOCAL: listed[:4],
+        PolicyScope.AWS: listed[4:],
+        PolicyScope.ALL: listed,
+    }
+    fake.list_policies.side_effect = lambda **kwargs: kinds[kwargs["scope"]]
+    monkeypatch.setattr(cli, "_service", lambda _: fake)
+
+    result = cli.dispatch(parser().parse_args(["list", *flags]), context())
+
+    assert result is not None
+    fake.list_policies.assert_called_once_with(scope=scope, include_tags=True)
+    assert [item["name"] for item in result.data["policies"]] == expected
+    assert result.data["managedOnly"] is managed_only
+    assert result.data["scope"] == scope.value
+    hint = [
+        "Showing hacksaws-managed policies. Use --all to include everything.",
+        "(--custom for all customer-managed, --aws for AWS-managed).",
+    ]
+    assert (result.message.splitlines()[-2:] == hint) is managed_only
+    assert ("Showing hacksaws-managed" in result.message) is managed_only
+
+
+def test_list_scope_flags_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit):
+        parser().parse_args(["list", "--all", "--custom"])
+    with pytest.raises(SystemExit):
+        parser().parse_args(["list", "--aws", "--all"])
+
+
 def test_get_and_versions_resolve_to_arn(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = service()
     monkeypatch.setattr(cli, "_service", lambda _: fake)

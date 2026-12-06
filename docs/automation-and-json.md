@@ -13,8 +13,20 @@ explicitly requested; progress timing and transient counts are never part of the
 stable envelope. `scope` is `canonical` or `all-account`;
 `inventoryComplete: false` means one or more candidates were omitted and the
 `warnings` array explains why. Explicit `--created` or `--adopted` filters still
-narrow an `--all-account` inventory; `detailsComplete` reports whether
-dependency-detail inclusion was requested, not whether warnings occurred.
+narrow an `--all` (alias `--all-account`) inventory; `detailsComplete` reports
+whether dependency-detail inclusion was requested, not whether warnings
+occurred.
+
+`iam list`, `iam role list`, and `iam policy list` default to Hacksaws-managed
+resources and report that view with a boolean `managedOnly` field: `true` for
+the default view and `false` when `--all` (or, for roles, `--custom` or
+`--service`; for policies, `--custom` or `--aws`) widens it. Ownership is the
+shared live-tag classification (current or legacy; unsafe tag sets are not
+owned) at any IAM path, so adopted resources outside `/hacksaws/` appear in the
+default view. For `iam list`, `scope` keeps its existing values: `canonical` now
+means the managed view (discovery is account-wide) and `all-account` means
+`--all`. Policy-list `scope` remains the IAM `Local`, `AWS`, or `All` value that
+was queried. The text-only footer hint that names `--all` never appears in JSON.
 
 ```shell
 hacksaws --json iam policy create agent.yaml --profile admin --dry-run

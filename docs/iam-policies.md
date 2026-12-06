@@ -4,6 +4,7 @@ Remote commands live under `hacksaws iam policy` (`remote` is an alias).
 
 ```shell
 hacksaws iam policy create agent.yaml AgentRead --profile admin --dry-run
+hacksaws iam policy list --profile admin
 hacksaws iam policy list "*Agent*" --custom --profile admin
 hacksaws iam policy get AgentRead --profile admin
 hacksaws iam policy export AgentRead agent.yaml --metadata nested --profile admin
@@ -11,6 +12,22 @@ hacksaws iam policy update AgentRead agent.yaml --profile admin
 hacksaws iam policy versions AgentRead --profile admin
 hacksaws iam policy delete AgentRead --profile admin
 ```
+
+`list` shows Hacksaws-owned customer-managed policies by default. Ownership is
+read from each customer-managed policy's live tags (current or legacy Hacksaws
+ownership; partial or conflicting tags are not owned), so adopted policies
+outside the configured IAM path are listed too. Widen the view with one of the
+mutually exclusive scope flags:
+
+| Flag       | Lists                                         |
+| ---------- | --------------------------------------------- |
+| (none)     | Hacksaws-owned customer-managed policies      |
+| `--custom` | every customer-managed policy, owned or not   |
+| `--aws`    | AWS-managed policies                          |
+| `--all`    | every AWS-managed and customer-managed policy |
+
+The default text view ends with a hint naming those flags; JSON reports the view
+as `managedOnly`.
 
 References accept names or ARNs. Create checks AWS first: identical state is
 `NO CHANGE`; different state is `CONFLICT`. Prefer `update`; use `--replace`

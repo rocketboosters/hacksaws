@@ -69,6 +69,9 @@ class FakeService:
             raise client_error("NoSuchEntity")
         return self.role
 
+    def get_role_summary(self, name: str) -> roles.RoleSnapshot:
+        return self.get_role(name)
+
     def list_roles(
         self, *, path_prefix: str = "/hacksaws/"
     ) -> tuple[roles.RoleSnapshot, ...]:
@@ -396,6 +399,171 @@ def test_list_custom_all_pattern_and_failed_probe(harness: Any) -> None:
     )
     assert indeterminate is not None
     assert indeterminate.data["roles"][0]["probe"] == "indeterminate"
+
+
+class ListingService:
+    """Multi-role service double that records which reads each scope performs."""
+
+    def __init__(self, *values: roles.RoleSnapshot) -> None:
+        self.values = {item.name: item for item in values}
+        self.summary_calls: list[str] = []
+        self.detail_calls: list[str] = []
+
+    def list_roles(self, *, path_prefix: str) -> tuple[roles.RoleSnapshot, ...]:
+        assert path_prefix == "/"
+        return tuple(replace(item, tags={}) for item in self.values.values())
+
+    def get_role_summary(self, name: str) -> roles.RoleSnapshot:
+        self.summary_calls.append(name)
+        return replace(self.values[name], attached_policies=(), inline_policies=())
+
+    def get_role(self, name: str) -> roles.RoleSnapshot:
+        self.detail_calls.append(name)
+        return self.values[name]
+
+
+UNTRUSTED = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": {"AWS": f"arn:aws:iam::{ACCOUNT_ID}:user/other"},
+            "Action": "sts:AssumeRole",
+        }
+    ],
+}
+
+
+def listing_roles() -> tuple[roles.RoleSnapshot, ...]:
+    current = {
+        roles.MANAGED_TAG: "true",
+        roles.OWNER_TAG: CALLER,
+        roles.ORIGIN_TAG: "adopted",
+    }
+    return (
+        role_snapshot(),
+        role_snapshot(
+            name="Locked",
+            arn=f"arn:aws:iam::{ACCOUNT_ID}:role/hacksaws/Locked",
+            trust=UNTRUSTED,
+        ),
+        role_snapshot(
+            name="Adopted",
+            arn=f"arn:aws:iam::{ACCOUNT_ID}:role/team/Adopted",
+            path="/team/",
+            tags=current,
+        ),
+        role_snapshot(
+            name="Unsafe",
+            arn=f"arn:aws:iam::{ACCOUNT_ID}:role/hacksaws/Unsafe",
+            tags={roles.MANAGED_TAG: "true"},
+        ),
+        role_snapshot(
+            name="Plain",
+            arn=f"arn:aws:iam::{ACCOUNT_ID}:role/Plain",
+            path="/",
+            tags={},
+        ),
+        role_snapshot(
+            name="AWSServiceRoleForExample",
+            arn=(
+                f"arn:aws:iam::{ACCOUNT_ID}:role/aws-service-role/example/"
+                "AWSServiceRoleForExample"
+            ),
+            path="/aws-service-role/example/",
+            tags={},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected", "summaries", "managed_only"),
+    [
+        ([], ["Agent", "Locked", "Adopted"], 6, True),
+        (["--custom"], ["Unsafe", "Plain"], 5, False),
+        (
+            ["--all"],
+            [
+                "Agent",
+                "Locked",
+                "Adopted",
+                "Unsafe",
+                "Plain",
+                "AWSServiceRoleForExample",
+            ],
+            0,
+            False,
+        ),
+        (["--service"], ["AWSServiceRoleForExample"], 0, False),
+    ],
+)
+def test_list_scopes_use_shared_ownership_and_bounded_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: list[str],
+    summaries: int,
+    managed_only: bool,
+) -> None:
+    service = ListingService(*listing_roles())
+    monkeypatch.setattr(cli, "_service", lambda _context: service)
+
+    result = cli.dispatch(parse(["list", *flags]), context())
+
+    assert result is not None
+    assert [item["name"] for item in result.data["roles"]] == expected
+    assert result.data["managedOnly"] is managed_only
+    # Tag-bearing summaries only where ownership decides membership; full
+    # dependency hydration only for the roles that are actually listed.
+    assert len(service.summary_calls) == summaries
+    assert sorted(service.detail_calls) == sorted(expected)
+    hint = "Showing hacksaws-managed roles. Use --all to include everything."
+    assert (result.message.splitlines()[-1] == hint) is managed_only
+    assert (hint in result.message) is managed_only
+
+
+def test_default_list_flags_untrusted_owned_roles_instead_of_hiding_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ListingService(*listing_roles())
+    monkeypatch.setattr(cli, "_service", lambda _context: service)
+
+    result = cli.dispatch(parse(["list"]), context())
+
+    assert result is not None
+    rows = {line.split()[0]: line.split() for line in result.message.splitlines()[1:4]}
+    assert rows["Agent"][1:] == ["/hacksaws/", "O?"]
+    assert rows["Locked"][1:] == ["/hacksaws/", "OD"]
+    assert rows["Adopted"][1:] == ["/team/", "O?"]
+    assert "D=caller not trusted (cannot assume)" in result.message
+    assert {item["name"]: item["assumability"] for item in result.data["roles"]} == {
+        "Agent": "indeterminate",
+        "Locked": "denied",
+        "Adopted": "indeterminate",
+    }
+    # JSON keeps fully hydrated dependency fields for listed roles.
+    assert result.data["roles"][0]["attachedPolicies"] == [
+        "arn:aws:iam::aws:policy/ReadOnlyAccess"
+    ]
+
+
+def test_list_patterns_filter_before_any_per_role_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ListingService(*listing_roles())
+    monkeypatch.setattr(cli, "_service", lambda _context: service)
+
+    result = cli.dispatch(parse(["list", "*/team/*"]), context())
+
+    assert result is not None
+    assert [item["name"] for item in result.data["roles"]] == ["Adopted"]
+    assert service.summary_calls == ["Adopted"]
+
+    empty = cli.dispatch(parse(["list", "Nope*"]), context())
+    assert empty is not None and empty.data["roles"] == []
+    assert empty.message.splitlines() == [
+        "NAME  PATH  FLAGS",
+        "Showing hacksaws-managed roles. Use --all to include everything.",
+    ]
 
 
 def test_update_and_delete_layered_safeguards(harness: Any) -> None:

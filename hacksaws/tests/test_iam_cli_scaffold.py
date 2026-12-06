@@ -647,7 +647,9 @@ def test_inventory_empty_scope_warnings_and_details_rendering() -> None:
         [], wide=False, query=owned_query, summary=empty
     )
     assert "AWS account 123456789012 (aws)" in rendered
-    assert "--all-account" in rendered
+    assert "Use --all to include resources not managed by Hacksaws." in rendered
+    assert "--all-account" not in rendered
+    assert "any IAM path" in rendered
     assert "untagged legacy" in rendered
     assert "Warnings:" in rendered
     assert "\x1b" not in rendered
@@ -668,6 +670,72 @@ def test_inventory_empty_scope_warnings_and_details_rendering() -> None:
         summary=replace(empty, items=(_inventory_item(),), details_complete=True),
     )
     assert "Deps" in detailed
+    assert detailed.endswith(
+        "\nShowing hacksaws-managed resources. Use --all to include everything."
+    )
+    widened = _iam_cli._inventory_text(
+        [item],
+        wide=True,
+        query=all_account,
+        summary=replace(empty, items=(_inventory_item(),), warnings=()),
+    )
+    assert "Showing hacksaws-managed" not in widened
+
+
+@pytest.mark.parametrize(
+    ("flags", "all_account", "managed_only", "scope"),
+    [
+        ([], False, True, "canonical"),
+        (["--all"], True, False, "all-account"),
+        (["--all-account"], True, False, "all-account"),
+    ],
+)
+def test_inventory_all_flag_aliases_and_managed_only_json(  # noqa: PLR0917
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    all_account: bool,
+    managed_only: bool,
+    scope: str,
+) -> None:
+    from hacksaws import _cli
+    from hacksaws import _sessions
+
+    queries: list[_iam_cleanup.InventoryQuery] = []
+
+    class Service:
+        def __init__(self, _context: object) -> None:
+            pass
+
+        def inventory_summary(
+            self, query: _iam_cleanup.InventoryQuery, *, progress: object = None
+        ) -> _iam_cleanup.InventorySummary:
+            del progress
+            queries.append(query)
+            return _iam_cleanup.InventorySummary(
+                "123456789012",
+                "aws",
+                "arn:aws:iam::123456789012:user/test",
+                (_inventory_item(),),
+                scope="all-account" if query.all_account else "canonical",
+            )
+
+    monkeypatch.setattr(_iam_cli._iam_cleanup, "CleanupService", Service)
+    monkeypatch.setattr(
+        _iam_cli.IamCommandContext, "create", lambda _args: SimpleNamespace()
+    )
+    monkeypatch.setattr(_sessions, "recover_journal", lambda: None)
+
+    _cli.console_main(["iam", "list", *flags, "--no-progress", "--json"])
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["data"]["managedOnly"] is managed_only
+    assert envelope["data"]["scope"] == scope
+    assert queries[-1].all_account is all_account
+    assert queries[-1].owned_only is managed_only
+
+    text = _cli.console_main(["iam", "list", *flags, "--no-progress"])
+    hinted = "Showing hacksaws-managed resources." in text.message
+    assert hinted is managed_only
 
 
 def test_inventory_cli_json_query_flags_and_progress_contract(
@@ -754,6 +822,7 @@ def test_inventory_progress_modes_help_and_interruption(
     help_text = capsys.readouterr().out
     assert help_result.exit_code == 0
     assert "--all-account" in help_text
+    assert "--all," in help_text or "--all " in help_text
     assert "--details" in help_text
     assert "--progress" in help_text
     assert "--no-progress" in help_text

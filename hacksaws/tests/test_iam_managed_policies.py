@@ -400,6 +400,31 @@ def test_summary_tags_use_one_metadata_read_without_documents_or_versions() -> N
     assert hydrated.versions == ()
 
 
+def test_with_tags_reads_only_tags_and_passes_aws_managed_records_through() -> None:
+    iam = StatefulIam()
+    service = make_service(iam)
+    listed = service.list_policies(
+        scope=managed.PolicyScope.LOCAL,
+        path_prefix=None,
+        include_tags=False,
+    )[0]
+
+    def unexpected_read(**_kwargs: object) -> dict[str, object]:
+        pytest.fail("tag-only ownership reads must not re-read policy metadata")
+
+    iam.get_policy = unexpected_read  # type: ignore[method-assign]
+    tagged = service.with_tags(listed)
+    assert not listed.owned
+    assert tagged.owned
+    assert tagged.policy_id == listed.policy_id
+
+    aws_record = replace(
+        listed, arn=managed.ManagedPolicyArn.parse(f"arn:{PARTITION}:iam::aws:policy/X")
+    )
+    iam.list_policy_tags = unexpected_read  # type: ignore[method-assign]
+    assert service.with_tags(aws_record) is aws_record
+
+
 def test_known_arn_dependencies_skip_policy_metadata_and_document_reads() -> None:
     iam = StatefulIam()
     service = make_service(iam)

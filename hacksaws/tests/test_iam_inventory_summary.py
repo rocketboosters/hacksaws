@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -124,6 +125,7 @@ class PolicyService:
         self.summaries = summaries
         self.hydrated = {item.arn.value: item for item in hydrated}
         self.list_calls: list[dict[str, object]] = []
+        self.tag_calls: list[str] = []
         self.summary_calls: list[str] = []
 
     def list_policies(
@@ -131,6 +133,12 @@ class PolicyService:
     ) -> tuple[managed.ManagedPolicyRecord, ...]:
         self.list_calls.append(dict(kwargs))
         return self.summaries
+
+    def with_tags(
+        self, item: managed.ManagedPolicyRecord
+    ) -> managed.ManagedPolicyRecord:
+        self.tag_calls.append(item.arn.value)
+        return self.hydrated[item.arn.value]
 
     def get_policy_summary(
         self, item: managed.ManagedPolicyRecord
@@ -188,7 +196,7 @@ def test_patterns_prefilter_summaries_but_never_establish_ownership() -> None:
         )
     )
 
-    assert roles_api.paths == [roles.DEFAULT_ROLE_PATH]
+    assert roles_api.paths == ["/"]
     assert set(roles_api.summary_calls) == {"MatchOwned", "MatchSpoof"}
     assert policies_api.list_calls == []
     assert [item.name for item in summary.items] == ["MatchOwned"]
@@ -219,6 +227,55 @@ def test_group_grants_require_live_policy_tag_classification() -> None:
     assert [(item.resource_type, item.name) for item in summary.items] == [
         (cleanup.ResourceType.GROUP_GRANT, group.name)
     ]
+
+
+def test_default_view_includes_owned_resources_outside_canonical_path() -> None:
+    adopted_role = role("TeamAdopted", origin="adopted", path="/team/")
+    canonical_role = role("Canonical")
+    unowned_role = role(
+        "TeamUnowned", managed_by_hacksaws=False, origin=None, path="/team/"
+    )
+    roles_api = RoleService(
+        (adopted_role, canonical_role, unowned_role),
+        (adopted_role, canonical_role, unowned_role),
+    )
+    adopted_policy = replace(
+        policy("LegacyRead", resource_id="policy-LegacyRead", origin="adopted"),
+        arn=managed.ManagedPolicyArn.parse(
+            f"arn:aws:iam::{ACCOUNT}:policy/legacy/LegacyRead"
+        ),
+        path="/legacy/",
+    )
+    unowned_policy = replace(
+        policy("Other", resource_id="", owned=False),
+        arn=managed.ManagedPolicyArn.parse(f"arn:aws:iam::{ACCOUNT}:policy/Other"),
+        path="/",
+        tags=(),
+    )
+    policies_api = PolicyService(
+        (adopted_policy, unowned_policy), (adopted_policy, unowned_policy)
+    )
+
+    summary = service(roles_api, policies_api).inventory_summary(
+        cleanup.InventoryQuery()
+    )
+
+    assert roles_api.paths == ["/"]
+    assert policies_api.list_calls == [
+        {"scope": managed.PolicyScope.LOCAL, "path_prefix": None, "include_tags": False}
+    ]
+    assert sorted(policies_api.tag_calls) == sorted(
+        (adopted_policy.arn.value, unowned_policy.arn.value)
+    )
+    # Unowned policies are ruled out by tags alone; only owned ones are revalidated.
+    assert policies_api.summary_calls == [adopted_policy.arn.value]
+    assert [(item.name, item.path) for item in summary.items] == [
+        ("LegacyRead", "/legacy/"),
+        ("Canonical", "/hacksaws/"),
+        ("TeamAdopted", "/team/"),
+    ]
+    assert summary.scope == "canonical"
+    assert summary.inventory_complete is True
 
 
 def test_all_account_origin_filters_are_honored_and_results_are_stable() -> None:

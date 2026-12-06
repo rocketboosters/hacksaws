@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from dataclasses import replace
 from pathlib import Path
@@ -269,14 +270,40 @@ def register(parser: argparse.ArgumentParser) -> None:
     get = _leaf(actions, "get", help_text="Show comprehensive IAM role state.")
     get.add_argument("role")
 
-    listing = _leaf(actions, "list", help_text="List IAM roles.")
-    listing.add_argument("patterns", nargs="*")
+    listing = _leaf(
+        actions,
+        "list",
+        help_text="List Hacksaws-managed IAM roles (use --all for every role).",
+    )
+    listing.add_argument(
+        "patterns",
+        nargs="*",
+        help="Case-insensitive fnmatch patterns matched against names and ARNs.",
+    )
     scope = listing.add_mutually_exclusive_group()
-    scope.add_argument("--custom", action="store_true")
-    scope.add_argument("--all", action="store_true")
-    scope.add_argument("--service", action="store_true")
-    listing.add_argument("--wide", action="store_true")
-    listing.add_argument("--probe", action="store_true")
+    scope.add_argument(
+        "--custom",
+        action="store_true",
+        help="List customer roles that Hacksaws does not manage.",
+    )
+    scope.add_argument(
+        "--all",
+        action="store_true",
+        help="List every role in the account, including unmanaged and service roles.",
+    )
+    scope.add_argument(
+        "--service",
+        action="store_true",
+        help="List AWS service-linked roles.",
+    )
+    listing.add_argument(
+        "--wide", action="store_true", help="Include ARN, duration, boundary, tags."
+    )
+    listing.add_argument(
+        "--probe",
+        action="store_true",
+        help="Attempt a live sts:AssumeRole for each listed role.",
+    )
 
     update = _leaf(
         actions, "update", help_text="Update mutable role fields.", mutation=True
@@ -1547,10 +1574,52 @@ def _matches(role: roles.RoleSnapshot, patterns: Iterable[str]) -> bool:
     )
 
 
+_LIST_WORKERS = 8
+MANAGED_HINT = "Showing hacksaws-managed {noun}. Use --all to include everything."
+
+
+def _service_role(role: roles.RoleSnapshot) -> bool:
+    return role.path.startswith("/aws-service-role/")
+
+
+def _list_candidates(
+    args: argparse.Namespace, service: roles.IamRoleService
+) -> list[roles.RoleSnapshot]:
+    """Select listed roles while reading only what each scope needs.
+
+    ``ListRoles`` never returns tags, so ownership requires one ``GetRole`` per
+    candidate. Hacksaws-owned roles can live outside the canonical path (adopted
+    roles keep their original path, and ``--path``/``iam.path`` can differ), so
+    the managed view still checks every pattern-matching role in the account,
+    but only with a single tag-bearing ``GetRole`` instead of full dependency
+    hydration. Full hydration is reserved for the roles that are listed.
+    """
+    summaries = [
+        item
+        for item in service.list_roles(path_prefix="/")
+        if _matches(item, args.patterns)
+    ]
+    if args.all:
+        return summaries
+    if args.service:
+        return [item for item in summaries if _service_role(item)]
+    if args.custom:
+        summaries = [item for item in summaries if not _service_role(item)]
+    with ThreadPoolExecutor(max_workers=_LIST_WORKERS) as executor:
+        tagged = list(
+            executor.map(lambda item: service.get_role_summary(item.name), summaries)
+        )
+    return [item for item in tagged if item.owned != args.custom]
+
+
 def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result:
     service = _service(context)
-    summaries = service.list_roles(path_prefix="/")
-    hydrated = [service.get_role(item.name) for item in summaries]
+    managed_only = not (args.all or args.custom or args.service)
+    candidates = _list_candidates(args, service)
+    with ThreadPoolExecutor(max_workers=_LIST_WORKERS) as executor:
+        hydrated = list(
+            executor.map(lambda item: service.get_role(item.name), candidates)
+        )
     selected: list[tuple[roles.RoleSnapshot, str, str]] = []
     warnings: list[str] = []
     if args.probe:
@@ -1559,22 +1628,10 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
             "in CloudTrail."
         )
     for role in hydrated:
-        owned = role.tags.get(roles.MANAGED_TAG) == "true"
-        service_role = role.path.startswith("/aws-service-role/")
         trust = _caller_trust(role, context)
         classification = roles.classify_assumability(
             trust_allows=trust, identity_allows=None
         ).classification
-        if args.service:
-            include = service_role
-        elif args.all:
-            include = True
-        elif args.custom:
-            include = not owned and not service_role
-        else:
-            include = owned and classification != "denied"
-        if not include or not _matches(role, args.patterns):
-            continue
         probe = ""
         if args.probe:
             try:
@@ -1601,10 +1658,11 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
         flags = "".join(
             flag
             for enabled, flag in (
-                (role.tags.get(roles.MANAGED_TAG) == "true", "O"),
+                (role.owned, "O"),
                 (classification_value == "potentially-allowed", "A"),
                 (classification_value == "indeterminate", "?"),
-                (role.path.startswith("/aws-service-role/"), "S"),
+                (classification_value == "denied", "D"),
+                (_service_role(role), "S"),
             )
             if enabled
         )
@@ -1631,7 +1689,7 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
         for row in rows
     )
     legend: list[str] = []
-    if any(role.tags.get(roles.MANAGED_TAG) == "true" for role, _, _ in selected):
+    if any(role.owned for role, _, _ in selected):
         legend.append("O=Hacksaws-owned")
     if any(
         classification == "potentially-allowed" for _, classification, _ in selected
@@ -1639,16 +1697,21 @@ def _list_result(args: argparse.Namespace, context: IamCommandContext) -> Result
         legend.append("A=potentially assumable")
     if any(classification == "indeterminate" for _, classification, _ in selected):
         legend.append("?=assumability indeterminate")
-    if any(role.path.startswith("/aws-service-role/") for role, _, _ in selected):
+    if any(classification == "denied" for _, classification, _ in selected):
+        legend.append("D=caller not trusted (cannot assume)")
+    if any(_service_role(role) for role, _, _ in selected):
         legend.append("S=service-linked")
     if legend:
         lines.append("Legend: " + "; ".join(legend))
     lines.extend(f"Warning: {warning}" for warning in warnings)
+    if managed_only:
+        lines.append(MANAGED_HINT.format(noun="roles"))
     data = {
         "roles": [
             {**_role_data(role), "assumability": classification, "probe": probe or None}
             for role, classification, probe in selected
         ],
+        "managedOnly": managed_only,
         "warnings": warnings,
     }
     return Result("IAM_ROLE_LIST", "\n".join(lines), data=data)

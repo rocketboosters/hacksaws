@@ -252,8 +252,9 @@ def register_parser(
         help="List Hacksaws-owned IAM roles, policies, and group grants.",
         description=(
             "Inventory live-tag-verified IAM resources in one verified AWS account. "
-            "The default fast scan uses canonical /hacksaws/ paths; use "
-            "--all-account for a comprehensive supported-resource scan."
+            "The default view lists Hacksaws-managed resources at any IAM path, "
+            "including adopted resources outside /hacksaws/; use --all to include "
+            "roles and customer-managed policies not managed by Hacksaws."
         ),
     )
     _selector_arguments(inventory)
@@ -348,12 +349,13 @@ def _inventory_arguments(parser: argparse.ArgumentParser) -> None:
     _resource_filters(parser)
     scope = parser.add_argument_group("inventory scope")
     scope.add_argument(
+        "--all",
         "--all-account",
+        dest="all_account",
         action="store_true",
         help=(
-            "Expand the default canonical /hacksaws/ scan to matching roles and "
-            "customer-managed policies across the whole account, including "
-            "resources not managed by Hacksaws."
+            "Include matching roles and customer-managed policies not managed by "
+            "Hacksaws (--all-account is an alias)."
         ),
     )
     scope.add_argument(
@@ -460,6 +462,11 @@ def _cleanup_origins(
     return frozenset(values or defaults)
 
 
+MANAGED_INVENTORY_HINT = (
+    "Showing hacksaws-managed resources. Use --all to include everything."
+)
+
+
 def _inventory_text(
     items: list[dict[str, object]],
     *,
@@ -484,11 +491,10 @@ def _inventory_text(
         else:
             message = (
                 f"No matching Hacksaws-owned IAM resources were found in {account}. "
-                "Scope: canonical /hacksaws/ paths with live-tag-verified ownership. "
-                "This fast scan can miss adopted resources outside the canonical "
-                "path, resources whose path changed, and untagged legacy resources. "
-                "Use --all-account for the comprehensive account scan; untagged "
-                "legacy resources cannot be classified as Hacksaws-owned."
+                "Scope: Hacksaws-managed resources at any IAM path with "
+                "live-tag-verified ownership; untagged legacy resources cannot be "
+                "classified as Hacksaws-owned. Use --all to include resources not "
+                "managed by Hacksaws."
             )
         return _inventory_warnings_text(message, warnings)
     headers: tuple[str, ...]
@@ -567,7 +573,10 @@ def _inventory_text(
             ),
         ]
     )
-    return _inventory_warnings_text(table, warnings)
+    rendered = _inventory_warnings_text(table, warnings)
+    if not all_account:
+        rendered += "\n" + MANAGED_INVENTORY_HINT
+    return rendered
 
 
 def _dependency_count(item: dict[str, object]) -> int:
@@ -629,6 +638,7 @@ def inventory_result(
         query, progress=progress
     )
     data = summary.as_dict()
+    data["managedOnly"] = query.owned_only and not query.all_account
     items = cast("list[dict[str, object]]", data["items"])
     return _configs.Result(
         "IAM_INVENTORY",

@@ -33,6 +33,35 @@ Role commands also support get/list/update/delete, tag CRUD, managed-policy
 attach/detach, and inline-policy list/get/export/put/edit/delete. Use
 `--dry-run` on every mutation.
 
+`iam role list` shows every Hacksaws-owned role by default, wherever its IAM
+path is, so adopted roles outside `/hacksaws/` are included. Ownership uses the
+same tag classification as adopt and release: current or legacy ownership tags
+count, while partial or conflicting `hacksaws:` tags do not. Owned roles whose
+trust policy does not name the caller stay visible and are flagged `D` instead
+of being hidden:
+
+```shell
+hacksaws iam role list --profile admin
+hacksaws iam role list --all --wide --profile admin
+```
+
+| Flag | Meaning                                             |
+| ---- | --------------------------------------------------- |
+| `O`  | Hacksaws-owned                                      |
+| `A`  | potentially assumable                               |
+| `?`  | assumability indeterminate (conditions, SCPs, etc.) |
+| `D`  | caller not trusted (cannot assume)                  |
+| `S`  | service-linked                                      |
+
+`ListRoles` does not return tags, so the default view reads one `GetRole` per
+pattern-matching role to verify ownership and fetches attachments, inline
+policies, and instance profiles only for the roles it lists. Pass patterns to
+narrow the scan. `--all` lists every role, `--custom` lists customer roles
+Hacksaws does not own, and `--service` lists service-linked roles. The default
+text view ends with
+`Showing hacksaws-managed roles. Use --all to include everything.`; JSON reports
+the view as `managedOnly`.
+
 Local document leaves accept ergonomic order-independent input:
 
 ```shell

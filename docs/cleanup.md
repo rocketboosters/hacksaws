@@ -9,17 +9,17 @@ Inspect the same account before planning cleanup:
 
 ```shell
 hacksaws iam list --profile admin
-hacksaws iam list "*ServiceBuzz*" --all-account --details --profile admin
+hacksaws iam list "*ServiceBuzz*" --all --details --profile admin
 ```
 
-The default fast inventory verifies live ownership tags only within canonical
-`/hacksaws/` paths. It can miss adopted resources elsewhere, custom or changed
-paths, and untagged legacy resources. `--all-account` performs the comprehensive
-supported-resource scan and includes unowned resources; untagged resources still
-cannot honestly be classified as Hacksaws-owned. `--details` adds dependency
-lookups. Explicit `--created` or `--adopted` filters still narrow an all-account
-scan. `--wide` changes only the table presentation. Human progress is sent to
-stderr after a short delay, while JSON remains one quiet final envelope.
+The default inventory shows only Hacksaws-managed resources, verified from live
+ownership tags at any IAM path, so adopted resources and custom or changed paths
+are included. `--all` (alias `--all-account`) also includes unowned resources;
+untagged resources still cannot honestly be classified as Hacksaws-owned.
+`--details` adds dependency lookups. Explicit `--created` or `--adopted` filters
+still narrow an `--all` scan. `--wide` changes only the table presentation.
+Human progress is sent to stderr after a short delay, while JSON remains one
+quiet final envelope.
 
 ```shell
 hacksaws cleanup "*ServiceBuzz*" --policies --profile admin --dry-run
