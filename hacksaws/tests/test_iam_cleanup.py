@@ -1351,3 +1351,58 @@ def test_lnt_residue_identity_mismatch_absence_and_stalled_queue() -> None:
         jitter=lambda _lower, upper: upper,
     )
     assert state["remaining"] == [item.key]
+
+
+def _adopted_outside_canonical_path() -> roles.RoleSnapshot:
+    return replace(
+        role("Adopted"),
+        arn=f"arn:aws:iam::{ACCOUNT}:role/legacy/Adopted",
+        path="/legacy/",
+    )
+
+
+def test_summary_default_finds_adopted_resource_outside_canonical_path() -> None:
+    selected, role_reads, _policy_reads = summary_service(
+        (_adopted_outside_canonical_path(), role("Native"))
+    )
+
+    inventory = selected.inventory_summary(
+        cleanup.InventoryQuery(resource_types=frozenset({cleanup.ResourceType.ROLE}))
+    )
+
+    assert role_reads.list_calls == ["/"]
+    assert [item.name for item in inventory.items] == ["Adopted", "Native"]
+
+
+def test_cleanup_discovery_is_unchanged_account_wide_owned_only() -> None:
+    # Cleanup plans from CleanupService.inventory(), which listed roles at "/" and
+    # all local policies before the managed-list change and still does; deletion
+    # candidates are narrowed only by live ownership tags, never by path prefix.
+    unowned = replace(
+        role("External"),
+        arn=f"arn:aws:iam::{ACCOUNT}:role/other/External",
+        path="/other/",
+        tags={},
+    )
+    selected = service((_adopted_outside_canonical_path(), unowned))
+
+    plan = selected.plan(cleanup.CleanupOptions(all_resources=True))
+
+    assert [item.name for item in plan.resources] == ["Adopted"]
+
+
+def test_cleanup_all_flag_is_not_the_inventory_account_wide_alias() -> None:
+    from hacksaws import _cli
+
+    parser = _cli._create_parser()
+    listed = parser.parse_args(["iam", "list", "--all"])
+    aliased = parser.parse_args(["iam", "list", "--all-account"])
+    root = parser.parse_args(["cleanup", "--all", "--dry-run"])
+    nested = parser.parse_args(["iam", "cleanup", "--all", "--dry-run"])
+
+    assert listed.all_account is aliased.all_account is True
+    assert root.all is nested.all is True
+    assert not hasattr(root, "all_account")
+    assert not hasattr(nested, "all_account")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["cleanup", "--all-account"])
