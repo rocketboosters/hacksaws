@@ -30,6 +30,15 @@ hacksaws mfa in admin --name horizon 123456
 hacksaws mfa in admin --name horizon --to default:debug 123456
 ```
 
+The profile, config file, and credentials file follow
+[AWS credential resolution](configuration.md#aws-credential-resolution), but
+login never uses ambient credentials: with no profile selected it uses `default`
+and labels it `(fallback)`. Hacksaws prints the destination files before
+writing. The profile may come from the environment, so
+`AWS_PROFILE=work hacksaws mfa login 123456` works. A lone six-digit value is
+always the code; if it also names a profile in the resolved files, login fails
+and asks for `PROFILE CODE`.
+
 In an interactive terminal, omit `123456` for a hidden MFA prompt. Use
 `--mfa-code-stdin` to read exactly one line from standard input. Supplying both
 forms is an error; JSON and non-TTY use require a positional or stdin code and
@@ -50,6 +59,9 @@ leaves the source and its legacy backup untouched.
 If an expired live MFA session has no usable managed original or matching legacy
 backup, restore that profile's original static credentials or its matching
 legacy backup, then run the same MFA login command again.
+
+An active session stays bound to the files it was created with; see
+[Sessions are bound to their files](profiles-and-sessions.md#sessions-are-bound-to-their-files).
 
 ## Roles and session policies
 

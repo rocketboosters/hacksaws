@@ -50,6 +50,18 @@ These are presentation rules only. `hacksaws status --json` retains the stable,
 secret-free lifecycle data, including raw state names, IAM references, and
 `remaining_seconds`; it never includes table symbols or key text.
 
+## Sessions are bound to their files
+
+Profile, config file, and credentials file resolve as described in
+[AWS credential resolution](configuration.md#aws-credential-resolution). Once a
+session is active, though, it is bound to the files recorded at login. Re-login,
+`logout`, `profile region`, and `status` use those files, labelled
+`(from active session)`, so a changed `AWS_CONFIG_FILE` or
+`AWS_SHARED_CREDENTIALS_FILE` cannot pair one file's saved original with another
+file. If the environment or flags now point elsewhere, Hacksaws warns that the
+newly resolved file is ignored and names the `hacksaws logout` that frees the
+profile. Log out first to switch files.
+
 Logout uses profile-section compare-and-swap. Unrelated file sections survive;
 drifted managed sections are skipped unless `--force` is explicit.
 

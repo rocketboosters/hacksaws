@@ -62,6 +62,50 @@ hacksaws config set history.max_bytes 52428800
 The limits use seconds, entries, and bytes. See
 [Local command history](history.md) for the redaction and retention contract.
 
+## AWS credential resolution
+
+Every command resolves its profile, config file, credentials file, and region
+through one shared resolver, each field independently, in this order. The first
+source that supplies a field wins:
+
+| Field            | 1. CLI flag                         | 2. Saved target                            | 3. Environment                            | 4. Default                       |
+| ---------------- | ----------------------------------- | ------------------------------------------ | ----------------------------------------- | -------------------------------- |
+| Profile          | `--profile` (or positional profile) | target source profile                      | `AWS_PROFILE`, then `AWS_DEFAULT_PROFILE` | none (see below)                 |
+| Config file      | `--directory/-d`, `--location/-n`   | target folder or recorded config file      | `AWS_CONFIG_FILE`                         | `~/.aws/config`                  |
+| Credentials file | `--directory/-d`, `--location/-n`   | target folder or recorded credentials file | `AWS_SHARED_CREDENTIALS_FILE`             | `~/.aws/credentials`             |
+| Region           | `--region`                          | saved region preferences                   | `AWS_REGION`, then `AWS_DEFAULT_REGION`   | profile region, then AWS default |
+
+The config and credentials paths are independent, so they may live in different
+folders. A saved target is a complete credential source: `--target` cannot be
+combined with `--profile`, `--location`, `--directory`, or `-n/--name`
+(`--account` may still accompany it as an assertion). Region precedence is
+unchanged; see [Regions and aliases](regions.md). Blank values are unset.
+
+Credential commands (`iam`, `config check/fix --remote`, `account add`, and
+inventory) behave in one of two modes:
+
+- **Profile selected** (by flag, target, or environment): only that profile
+  supplies credentials. Ambient `AWS_ACCESS_KEY_ID`, web-identity, container,
+  and instance-metadata credentials never override it. This deliberately differs
+  from boto3, where environment keys beat `AWS_PROFILE`.
+- **No profile selected anywhere**: boto3's full provider chain runs against the
+  resolved files (environment keys, `[default]`, web identity, SSO, container,
+  instance metadata) and Hacksaws reports which provider supplied the keys.
+
+Login and write commands (`mfa`, `pk`/`web`, `assume`, `logout`, and
+`profile region get|set|clear`) use the same precedence but never the ambient
+chain. With nothing selected they use profile `default`, labelled `(fallback)`,
+and print the profile and files they will change before writing. A selected
+profile that does not exist fails with an error naming the profile, where it was
+selected, and the files searched. `AWS_ENDPOINT_URL*` and configured endpoint
+URLs are always ignored, and the process environment is restored after every
+command.
+
+Text output for IAM commands, and the prompt before any confirmation, begins
+with a `Credentials:` block showing the profile or provider, files, and region
+with their sources (for example `(from AWS_PROFILE)`). JSON output carries the
+same secret-free data; see [Automation and JSON](automation-and-json.md).
+
 ## AWS environment values
 
 Hacksaws treats an unset, empty, or whitespace-only value for any `AWS_*`

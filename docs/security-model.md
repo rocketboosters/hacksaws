@@ -3,6 +3,25 @@
 Hacksaws reduces credential blast radius; it cannot make readable credentials
 secret from a process with equivalent filesystem access.
 
+Credentials are resolved from flags, saved targets, and the AWS environment (see
+[AWS credential resolution](configuration.md#aws-credential-resolution)), so the
+guarantees are about which source may supply them:
+
+- A selected profile is the only credential source. Ambient environment keys,
+  web identity, container, and instance-metadata credentials can never silently
+  replace it, unlike boto3 where `AWS_ACCESS_KEY_ID` beats `AWS_PROFILE`.
+- Only when no profile is selected do read and IAM commands use the full
+  provider chain, and they print the provider that supplied credentials.
+- Login and write commands never use the ambient chain; an unselected profile is
+  `default`, shown as `(fallback)`.
+- `AWS_ENDPOINT_URL*` and configured endpoint URLs are always ignored, so
+  credentials are not redirected to another service endpoint.
+- Every command shows the profile and files it reads or will change, and
+  restores the process environment afterward. Output never contains secrets.
+- An active session stays bound to the files recorded at login, so a different
+  `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE` cannot make logout or
+  re-login mix files.
+
 For MFA login, persistent unauthenticated source credentials remain available.
 They should permit only the MFA/bootstrap operations required by the workflow.
 MFA-authenticated intermediate credentials are not backed up when a role or

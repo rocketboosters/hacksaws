@@ -23,6 +23,23 @@ hacksaws cleanup --all --profile admin --dry-run --json
 hacksaws assume admin --role AgentSession --to default:agent --yes --json
 ```
 
+Results from commands that use AWS credentials include a secret-free
+`credentials` object describing where they came from (see
+[AWS credential resolution](configuration.md#aws-credential-resolution)):
+
+- `profile` and `profile_source`: the selected profile, or `null` when the
+  provider chain was used. Sources are `--profile`, `argument`, `target`,
+  `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `fallback`, or `none`.
+- `config_file`, `config_file_source`, `credentials_file`, and
+  `credentials_file_source`: absolute paths and their sources (`--directory`,
+  `--location`, `--name`, `target`, `AWS_CONFIG_FILE`,
+  `AWS_SHARED_CREDENTIALS_FILE`, `session`, or `default`).
+- `target`, `provider` (the botocore provider that supplied keys), `region`, and
+  `region_source`.
+
+Login and write results also describe the source side as `sourceCredentials`. An
+active-session file mismatch is reported in `warnings`.
+
 Global color controls are `--color auto|always|never` and `--no-color`.
 Automation should inspect both numeric exit codes and symbolic result codes or
 classifications. Cleanup plan JSON uses `planned`, `no-matches`, or `blocked`.

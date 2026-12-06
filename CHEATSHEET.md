@@ -372,7 +372,8 @@ hacksaws iam|remote [same selectors] recovery continue|rollback JOURNAL_ID
 Selectors are visible on and should normally be placed on each terminal command:
 
 ```text
---profile PROFILE              AWS profile (default: default)
+--profile PROFILE              AWS profile (default: AWS_PROFILE, then AWS_DEFAULT_PROFILE,
+                               else the boto3 provider chain)
 --location NAME                ~/.aws-NAME (`default` and `.` mean ~/.aws)
 -d, --directory PATH           explicit AWS config directory
 --target NAME                  saved source; conflicts with profile/location/directory
@@ -383,7 +384,8 @@ Selectors are visible on and should normally be placed on each terminal command:
 ```
 
 Selector abbreviations and duplicates are rejected. `--location` conflicts with
-`--directory`; `--profile` composes with either one.
+`--directory`; `--profile` composes with either one. Omitted selectors defer to
+the environment; see [Credential resolution](#credential-resolution).
 
 ### Inventory and Leave No Trace cleanup
 
@@ -423,13 +425,41 @@ is selected. `scope` identifies `canonical` or `all-account`, while
 Cleanup exit codes: `0` complete/executable plan, `1` input/auth/planning
 failure, `2` partial or dependency-blocked, `3` safety refusal.
 
-The shared IAM context resolves and freezes credentials while `AWS_CONFIG_FILE`
-and `AWS_SHARED_CREDENTIALS_FILE` are bound to the selected
-profile/location/directory. It creates IAM, STS, and Access Analyzer clients and
-verifies `sts:GetCallerIdentity` inside that same scope, restores every ambient
-credential-provider variable exactly afterward, and rejects a caller
-account/partition mismatch. Use a saved target only when its source account is
+The shared IAM context resolves credentials once, verifies
+`sts:GetCallerIdentity` in that same scope, rejects a caller account/partition
+mismatch, and restores the process environment exactly afterward. It prints a
+`Credentials:` block (also before confirmation prompts) and adds a secret-free
+`credentials` object to JSON. Use a saved target only when its source account is
 the intended management account; no selector performs an implicit login.
+
+### Credential resolution
+
+Profile, config file, credentials file, and region resolve per field: CLI flag,
+then saved target, then environment, then defaults.
+
+```text
+profile      --profile > target > AWS_PROFILE > AWS_DEFAULT_PROFILE > none
+config       -d/--location/-n > target > AWS_CONFIG_FILE > ~/.aws/config
+credentials  -d/--location/-n > target > AWS_SHARED_CREDENTIALS_FILE > ~/.aws/credentials
+region       --region > AWS_REGION > AWS_DEFAULT_REGION > ... (see Regions)
+```
+
+- A selected profile is the only credential source; ambient `AWS_ACCESS_KEY_ID`
+  and similar variables never override it (unlike boto3).
+- With no profile selected, read/IAM commands use boto3's full provider chain
+  and report the provider. `AWS_ENDPOINT_URL*` is always ignored.
+- `mfa`, `pk`/`web`, `assume`, `logout`, and `profile region` never use the
+  ambient chain: nothing selected means profile `default` `(fallback)`. They
+  print the destination before writing.
+  `AWS_PROFILE=work hacksaws mfa login 123456` works; a lone six-digit value
+  that names a profile is an error.
+- Active sessions stay bound to their recorded files (`(from active session)`);
+  a warning names the `hacksaws logout` needed to switch files.
+- `--target` cannot be combined with `--profile`, `--location`, `-n`, or
+  `--directory`.
+
+See
+[AWS credential resolution](docs/configuration.md#aws-credential-resolution).
 
 Normal remote mutations use schema-one journals under
 `~/.hacksaws/iam-recovery/`, separate from the login transaction journal. Each

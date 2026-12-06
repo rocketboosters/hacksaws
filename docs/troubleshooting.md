@@ -7,6 +7,26 @@ verification requires the Botocore CRT extra, which is a project dependency.
 Hacksaws rolls back partially written browser-login state when verification
 fails.
 
+## Profile not found, or stale `AWS_PROFILE`
+
+A command that fails with `AWS profile 'NAME' (from AWS_PROFILE) was not found`
+names the profile, where it was selected, and the config and credentials files
+searched. The environment often still selects a profile that logout removed.
+Unset it (`unset AWS_PROFILE` in POSIX shells, `Remove-Item Env:AWS_PROFILE` in
+PowerShell), pass `--profile`, or check `AWS_CONFIG_FILE` and
+`AWS_SHARED_CREDENTIALS_FILE`. Precedence is in
+[AWS credential resolution](configuration.md#aws-credential-resolution).
+
+## A file is "ignored because its active session uses" another file
+
+An active session is bound to the files recorded at login. If `AWS_CONFIG_FILE`,
+`AWS_SHARED_CREDENTIALS_FILE`, a flag, or a target now resolves differently,
+Hacksaws warns that the new file is ignored and keeps using the recorded one
+(shown as `(from active session)`). Run the `hacksaws logout` command named in
+the warning, then repeat the command to switch files, or restore the original
+environment. See
+[Sessions are bound to their files](profiles-and-sessions.md#sessions-are-bound-to-their-files).
+
 ## `PackedPolicyTooLarge`
 
 AWS compresses session policies, policy ARNs, and session tags into a separate

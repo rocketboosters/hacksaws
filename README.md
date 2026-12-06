@@ -239,6 +239,24 @@ hacksaws logout --all --except "default:prod*" --except "+hacw"
 Tracked ECR logins are removed by default; use `--keep-ecr` deliberately.
 Unknown external profiles are never altered.
 
+## Credential resolution
+
+Every command resolves its profile, config file, credentials file, and region
+per field, first match wins:
+
+1. CLI flag (`--profile`, `--location`/`-n`, `--directory`/`-d`)
+2. Saved target (`+TARGET` or `--target`)
+3. Environment (`AWS_PROFILE`, then `AWS_DEFAULT_PROFILE`; `AWS_CONFIG_FILE`;
+   `AWS_SHARED_CREDENTIALS_FILE`; `AWS_REGION`, then `AWS_DEFAULT_REGION`)
+4. Defaults (`~/.aws/config`, `~/.aws/credentials`)
+
+A selected profile is the only credential source; ambient environment keys never
+override it. With no profile selected, read and IAM commands use boto3's
+provider chain and report which provider was used, while login and write
+commands fall back to the `default` profile and print the files they will
+change. See
+[AWS credential resolution](docs/configuration.md#aws-credential-resolution).
+
 ## Credential threat model
 
 The MFA workflow involves three distinct credentials:

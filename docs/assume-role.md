@@ -26,6 +26,12 @@ hacksaws assume admin agent --name horizon --role AgentSession
 Here `SOURCE` is `admin` and positional `DEST` is `agent`; `DEST` is exactly
 equivalent to `--to-profile agent` and conflicts with other destination forms.
 
+`SOURCE` is optional when `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` selects the
+source. The source profile and files otherwise resolve as described in
+[AWS credential resolution](configuration.md#aws-credential-resolution); assume
+never uses ambient credentials and shows the resolved source and destination
+before the preview. A saved target cannot be combined with `-n/--name`.
+
 ## Destination safety
 
 A destination is mandatory. Choose exactly one:

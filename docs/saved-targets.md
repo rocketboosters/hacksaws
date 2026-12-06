@@ -21,6 +21,12 @@ positional profile or MFA code cannot silently become a target name.
 JSON and other noninteractive execution never prompts. Bare `--save` fails with
 exit code 2 and `SAVE_NAME_REQUIRED` before AWS authentication begins.
 
+A saved target is a complete credential source. `--target`/`+NAME` cannot be
+combined with `--location`, `-n/--name`, `-d/--directory`, or (on read commands)
+`--profile`; Hacksaws rejects the mix instead of ignoring a flag. Anything the
+target leaves unset falls through to the environment; see
+[AWS credential resolution](configuration.md#aws-credential-resolution).
+
 ## What is saved
 
 Hacksaws creates a small configuration graph:
@@ -31,6 +37,11 @@ Hacksaws creates a small configuration graph:
   duration; and
 - a target containing the source and destination profile locations plus the
   optional boundary.
+
+When an endpoint's config and credentials files are not the standard files of
+its folder (for example `AWS_CONFIG_FILE` points elsewhere), the target also
+stores those exact absolute paths, and resolution uses them. Targets without
+them behave as before.
 
 No live credentials, browser tokens, MFA codes, ECR authorization, or other
 login state is copied into configuration. External IDs are omitted unless the
