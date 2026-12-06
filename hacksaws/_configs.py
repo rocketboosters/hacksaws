@@ -19,9 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from hacksaws import _credential_source
-
     from rich.text import Text
+
+    from hacksaws import _credential_source
 
 ContainerEngine = Literal["docker", "podman"]
 EXIT_OK = 0

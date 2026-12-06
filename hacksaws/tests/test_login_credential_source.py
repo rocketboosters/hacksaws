@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from rich.text import Text
 
 from hacksaws import _cli
 from hacksaws import _configs
@@ -976,6 +977,7 @@ def _source() -> _credential_source.CredentialSource:
 
 def test_policy_and_role_prompts_show_credentials_before_confirmation(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _configs.configure_output()
     prompts: list[str] = []
@@ -1000,15 +1002,21 @@ def test_policy_and_role_prompts_show_credentials_before_confirmation(
         assert prompt.index("Credentials:") < prompt.index("Type exactly")
 
     monkeypatch.setattr(_iam_role_cli, "_input", answer(role_prompts))
-    monkeypatch.setattr(_iam_role_cli, "_preview", lambda _plan: "PLAN")
+    monkeypatch.setattr(_iam_role_cli, "_role_plan_view", lambda _plan: "VIEW")
+    monkeypatch.setattr(
+        _iam_role_cli._mutation_view, "change_rich", lambda _view: Text("PLAN")
+    )
     plan = SimpleNamespace(operations=[object()], kind="role-update", resources=[])
+    capsys.readouterr()
     with _credential_source.confirming(_source()):
         assert _iam_role_cli._confirm_plan(args, plan)  # type: ignore[arg-type]
         assert _iam_role_cli._confirm_exact("Detach", "yes", yes=False)
-    assert all(
-        prompt.startswith("Credentials: profile 'admin'") for prompt in role_prompts
-    )
-    assert role_prompts[0].index("Credentials:") < role_prompts[0].index("Type 'yes'")
+    printed = capsys.readouterr().out
+    # The plan prompt prints credentials, then the styled plan, then asks.
+    assert printed.startswith("Credentials: profile 'admin'")
+    assert printed.index("Credentials:") < printed.index("PLAN")
+    assert role_prompts[0].startswith("Type 'yes'")
+    assert role_prompts[1].startswith("Credentials: profile 'admin'")
 
 
 def test_iam_dispatch_binds_credentials_for_adapter_confirmations(
