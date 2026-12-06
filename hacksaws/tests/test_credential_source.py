@@ -802,8 +802,8 @@ def test_policy_fallback_session_uses_shared_resolver(
 def test_login_context_helpers_bind_their_explicit_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Context keeps login-path semantics but builds sessions via the resolver."""
-    monkeypatch.setenv("AWS_PROFILE", "ignored-by-login-paths")
+    """Login contexts honor AWS_PROFILE but bind sessions to their explicit folder."""
+    monkeypatch.setenv("AWS_PROFILE", "work")
     monkeypatch.setenv("AWS_ENDPOINT_URL_ECR", "https://attacker.invalid")
     before = dict(os.environ)
     seen: list[dict[str, object]] = []
@@ -848,8 +848,8 @@ def test_login_context_helpers_bind_their_explicit_folder(
             ecr_region=[],
         )
     )
-    assert context.profile == "default"
-    assert context.credential_source.profile_source == "--profile"
+    assert context.profile == "work"
+    assert context.credential_source.profile_source == "AWS_PROFILE"
     assert context.credential_source.config_file_source == "--directory"
     account = _configs.AwsAccount.from_context(context)
     assert account.region_name == "eu-west-1"
@@ -858,12 +858,12 @@ def test_login_context_helpers_bind_their_explicit_folder(
     assert registry.startswith(ACCOUNT)
     assert seen == [
         {
-            "profile_name": "default",
+            "profile_name": "work",
             "config": str(tmp_path / "aws" / "config"),
             "endpoint": None,
         },
         {
-            "profile_name": "default",
+            "profile_name": "work",
             "region_name": "us-east-1",
             "config": str(tmp_path / "aws" / "config"),
             "endpoint": None,
@@ -874,4 +874,12 @@ def test_login_context_helpers_bind_their_explicit_folder(
         argparse.Namespace(profile="ops", aws_account_name="west", directory=None)
     )
     assert located.aws_directory == Path.home() / ".aws-west"
-    assert located.credential_source.config_file_source == "--location"
+    assert located.credential_source.config_file_source == "--name"
+    monkeypatch.delenv("AWS_PROFILE")
+    fallback = _configs.Context(argparse.Namespace(profile=None, directory=None))
+    assert fallback.profile == "default"
+    assert fallback.credential_source.profile_source == "fallback"
+    assert fallback.credential_source.selected
+    assert fallback.credential_source.text_lines()[0] == (
+        "Credentials: profile 'default' (fallback)"
+    )

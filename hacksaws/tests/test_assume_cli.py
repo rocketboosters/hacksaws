@@ -153,8 +153,16 @@ def test_assume_validation_normalizes_shorthand_and_rejects_unsafe_combinations(
     _cli._validate_assume(default_source)
     assert default_source.profile == "default"
 
+    # Without SOURCE or a saved target the source profile is resolved later from
+    # AWS_PROFILE / AWS_DEFAULT_PROFILE, else the labelled 'default' fallback.
+    environment_source = _cli._create_parser().parse_args(
+        ["assume", "--role", "AgentSession", "--self"]
+    )
+    _cli._validate_assume(environment_source)
+    assert environment_source.profile is None
+    assert environment_source.target is None
+
     invalid = (
-        ["assume", "--role", "AgentSession", "--self"],
         ["assume", "+", "--self"],
         ["assume", "+Open", "--target", "Bounded", "--self"],
         ["assume", "admin", "--role", "AgentSession"],

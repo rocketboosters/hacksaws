@@ -8,7 +8,6 @@ import fnmatch
 import getpass
 import io
 import json
-import os
 import re
 import sys
 import unicodedata
@@ -199,8 +198,16 @@ def _login_arguments(parser: argparse.ArgumentParser, *, browser: bool = False) 
         "profile",
         nargs="?",
         help=(
-            "Source/destination AWS profile. A leading non-alphanumeric character "
-            "selects a saved target; +TARGET is the documented form."
+            "Source/destination AWS profile (default: AWS_PROFILE, then "
+            "AWS_DEFAULT_PROFILE, else 'default' as a labelled fallback). A leading "
+            "non-alphanumeric character selects a saved target; +TARGET is the "
+            "documented form."
+            + (
+                ""
+                if browser
+                else " A lone six-digit value is the MFA CODE, so "
+                "`AWS_PROFILE=work hacksaws mfa login 123456` works."
+            )
         ),
     )
     if not browser:
@@ -233,15 +240,17 @@ def _login_arguments(parser: argparse.ArgumentParser, *, browser: bool = False) 
         "--dir",
         "--directory",
         dest="directory",
-        default="~/.aws",
-        help="Source AWS directory (default: ~/.aws).",
+        help=(
+            "Source AWS directory holding config and credentials (default: "
+            "AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE, each else ~/.aws)."
+        ),
     )
     parser.add_argument(
         "-n",
         "--name",
         "--account-name",
         dest="aws_account_name",
-        help="Source location name, selecting ~/.aws-NAME.",
+        help="Source location name, selecting ~/.aws-NAME (wins over --directory).",
     )
     parser.add_argument(
         "--to",
@@ -297,13 +306,31 @@ def _login_arguments(parser: argparse.ArgumentParser, *, browser: bool = False) 
 
 def _logout_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "profile", nargs="?", default="default", help="AWS profile to clear."
+        "profile",
+        nargs="?",
+        help=(
+            "AWS profile to clear (default: AWS_PROFILE, then AWS_DEFAULT_PROFILE, "
+            "else 'default' as a labelled fallback)."
+        ),
     )
     parser.add_argument("--target", help="Use a saved target's destination.")
     parser.add_argument(
-        "-d", "--dir", "--directory", dest="directory", default="~/.aws"
+        "-d",
+        "--dir",
+        "--directory",
+        dest="directory",
+        help=(
+            "AWS directory holding config and credentials (default: "
+            "AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE, each else ~/.aws)."
+        ),
     )
-    parser.add_argument("-n", "--name", "--account-name", dest="aws_account_name")
+    parser.add_argument(
+        "-n",
+        "--name",
+        "--account-name",
+        dest="aws_account_name",
+        help="Location name, selecting ~/.aws-NAME (wins over --directory).",
+    )
     parser.add_argument(
         "--all", action="store_true", help="Log out every managed session."
     )
@@ -335,8 +362,9 @@ def _assume_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="?",
         metavar="SOURCE",
         help=(
-            "Source AWS profile. A leading non-alphanumeric character selects a "
-            "saved target; +TARGET is the documented form."
+            "Source AWS profile (default: AWS_PROFILE, then AWS_DEFAULT_PROFILE, "
+            "else 'default' as a labelled fallback). A leading non-alphanumeric "
+            "character selects a saved target; +TARGET is the documented form."
         ),
     )
     parser.add_argument(
@@ -350,7 +378,10 @@ def _assume_arguments(parser: argparse.ArgumentParser) -> None:
         "--name",
         "--account-name",
         dest="aws_account_name",
-        help="Source location name, selecting ~/.aws-NAME (default: ~/.aws).",
+        help=(
+            "Source location name, selecting ~/.aws-NAME (default: AWS_CONFIG_FILE "
+            "and AWS_SHARED_CREDENTIALS_FILE, each else ~/.aws)."
+        ),
     )
     parser.add_argument(
         "--target",
@@ -429,7 +460,7 @@ def _assume_arguments(parser: argparse.ArgumentParser) -> None:
     _save_arguments(parser)
     parser.set_defaults(
         action="assume",
-        directory="~/.aws",
+        directory=None,
         force=False,
         ecr=False,
         podman=False,
@@ -440,16 +471,22 @@ def _assume_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _credential_selector(parser: argparse.ArgumentParser) -> None:
+def _credential_selector(
+    parser: argparse.ArgumentParser, *, write: bool = False
+) -> None:
     selector = parser.add_mutually_exclusive_group()
     selector.add_argument(
         "--profile",
         "--name",
         dest="profile",
         help=(
-            "AWS profile that exclusively supplies credentials for verification "
-            "(default: AWS_PROFILE, then AWS_DEFAULT_PROFILE, else the default "
-            "provider chain)."
+            "AWS profile whose config section is read or changed (default: "
+            "AWS_PROFILE, then AWS_DEFAULT_PROFILE, else 'default' as a labelled "
+            "fallback)."
+            if write
+            else "AWS profile that exclusively supplies credentials for "
+            "verification (default: AWS_PROFILE, then AWS_DEFAULT_PROFILE, else "
+            "the default provider chain)."
         ),
     )
     selector.add_argument(
@@ -861,7 +898,7 @@ def _create_parser() -> argparse.ArgumentParser:
     profile_region_get = profile_region_actions.add_parser(
         "get", help="Show the profile's currently stored region."
     )
-    _credential_selector(profile_region_get)
+    _credential_selector(profile_region_get, write=True)
     profile_region_get.add_argument(
         "--json", action="store_true", help="Emit stable JSON."
     )
@@ -878,14 +915,14 @@ def _create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Accept a canonical-shaped region absent from bundled metadata.",
     )
-    _credential_selector(profile_region_set)
+    _credential_selector(profile_region_set, write=True)
     profile_region_set.add_argument(
         "--json", action="store_true", help="Emit stable JSON."
     )
     profile_region_clear = profile_region_actions.add_parser(
         "clear", help="Remove the region stored on the profile."
     )
-    _credential_selector(profile_region_clear)
+    _credential_selector(profile_region_clear, write=True)
     profile_region_clear.add_argument(
         "--json", action="store_true", help="Emit stable JSON."
     )
@@ -1468,7 +1505,7 @@ def _validate_login(namespace: argparse.Namespace) -> None:
         ]
         if (
             any(value is not None for value in overrides)
-            or getattr(namespace, "directory", "~/.aws") != "~/.aws"
+            or getattr(namespace, "directory", None) is not None
         ):
             raise _UsageError(
                 "A saved target is a secure preset; source, destination, role, and policy cannot be overridden."
@@ -1510,8 +1547,6 @@ def _validate_assume(namespace: argparse.Namespace) -> None:
         profile = None
     if namespace.target and not namespace.target.startswith("+"):
         namespace.target = "+" + namespace.target
-    if not (profile or namespace.target):
-        raise _UsageError("Assume requires a source profile or saved target.")
     if namespace.self_destination and namespace.keep_source:
         raise _UsageError("--self cannot be combined with --keep-source.")
     if namespace.self_destination and (namespace.to_directory or namespace.to_profile):
@@ -1640,7 +1675,7 @@ def _assume_preview_text(preview: dict[str, Any]) -> str:
         lines.append(f"  {label}: {text}")
         rendered.add(key)
     for key, value in preview.items():
-        if key in rendered or key == "warnings":
+        if key in rendered or key in {"warnings", "credentials", "sourceCredentials"}:
             continue
         text = (
             json.dumps(value, sort_keys=True)
@@ -1659,7 +1694,10 @@ def _run_assume(context: _configs.Context) -> _configs.Result:
     _validate_assume(context.args)
     plan = _sessions.prepare_assume_role(context)
     preview = _sessions.assume_role_preview(plan)
-    rendered = _assume_preview_text(preview)
+    destination = "\n".join(_sessions.assume_destination_lines(plan))
+    rendered = f"{destination}\n{_assume_preview_text(preview)}".lstrip("\n")
+    if bool(context.args.yes) and destination and not _configs.json_output_enabled():
+        print(destination, file=sys.stderr, flush=True)  # noqa: T201
     if not bool(context.args.yes):
         if _configs.json_output_enabled() or not sys.stdin.isatty():
             return _configs.Result(
@@ -1696,6 +1734,37 @@ def _run_assume(context: _configs.Context) -> _configs.Result:
     )
 
 
+_MFA_CODE = re.compile(r"\d{6}")
+
+
+def _assign_mfa_positionals(namespace: argparse.Namespace) -> None:
+    """Resolve ``mfa login`` positionals into PROFILE and CODE unambiguously.
+
+    Accepted forms are ``PROFILE CODE``, ``+TARGET CODE``, ``--target NAME CODE``,
+    and a lone ``CODE`` (exactly six digits) whose profile then comes from
+    ``AWS_PROFILE``/``AWS_DEFAULT_PROFILE`` or the labelled ``default``
+    fallback. A lone non-code value stays the PROFILE (the code is then
+    prompted for or read with ``--mfa-code-stdin``); a lone all-digit value of
+    another length is rejected as an unclear mistyped code or profile.
+    """
+    profile = getattr(namespace, "profile", None)
+    if profile is None or getattr(namespace, "mfa_code", None) is not None:
+        return
+    if getattr(namespace, "target", None):
+        namespace.mfa_code, namespace.profile = profile, None
+        return
+    if bool(getattr(namespace, "mfa_code_stdin", False)):
+        return
+    if _MFA_CODE.fullmatch(profile):
+        namespace.mfa_code, namespace.profile = profile, None
+    elif profile.isdigit():
+        raise _UsageError(
+            f"{profile!r} is neither a six-digit MFA code nor an unambiguous "
+            f"profile. Pass a six-digit CODE, or PROFILE CODE to use a profile "
+            f"named {profile!r}."
+        )
+
+
 def _run_mfa(context: _configs.Context) -> _configs.Result:
     """Execute MFA through the transactional session lifecycle."""
     action = cast("str | None", context.args.action)
@@ -1710,10 +1779,6 @@ def _run_mfa(context: _configs.Context) -> _configs.Result:
     if action in {"logout", "out"}:
         return _run_logout(context)
     _validate_login(context.args)
-    if context.args.profile is None and not context.args.target:
-        raise _configs.OperationalError(
-            "MFA login requires a source profile unless a saved target supplies it."
-        )
     if context.args.mfa_code is not None and bool(
         getattr(context.args, "mfa_code_stdin", False)
     ):
@@ -1729,6 +1794,7 @@ def _run_mfa(context: _configs.Context) -> _configs.Result:
                 "MFA login requires a token code; provide it positionally or use "
                 "--mfa-code-stdin."
             )
+        _sessions.announce_login_destination(context, "mfa")
         context.args.mfa_code = getpass.getpass("MFA token code: ").strip()
         context.args.mfa_code_source = "prompt"
     else:
@@ -1737,6 +1803,22 @@ def _run_mfa(context: _configs.Context) -> _configs.Result:
         raise _configs.OperationalError("MFA token code cannot be empty.")
     _history.call_safely(_history.note_mfa_code, source=context.args.mfa_code_source)
     return _sessions.mfa_login(context)
+
+
+def _normalize_logout_selector(args: argparse.Namespace) -> None:
+    """Normalize ``.``/``default`` and ``+TARGET`` shorthand for one logout.
+
+    An omitted PROFILE stays unset so the shared resolver can apply
+    ``AWS_PROFILE``/``AWS_DEFAULT_PROFILE`` before the labelled fallback.
+    """
+    profile = args.profile
+    if profile in {".", "default"}:
+        args.profile = "default"
+    elif profile and not profile[0].isalnum() and not args.target:
+        if len(profile) == 1:
+            raise _configs.OperationalError("A target shorthand requires a name.")
+        args.target = "+" + profile[1:]
+        args.profile = None
 
 
 def _run_logout(context: _configs.Context) -> _configs.Result:
@@ -1806,18 +1888,16 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
             report,
             kind="info",
         )
-    profile = context.args.profile
-    if profile in {".", "default"}:
-        context.args.profile = "default"
-    elif profile and not profile[0].isalnum() and not context.args.target:
-        if len(profile) == 1:
-            raise _configs.OperationalError("A target shorthand requires a name.")
-        context.args.target = "+" + profile[1:]
-        context.args.profile = "default"
+    _normalize_logout_selector(context.args)
     _sessions.recover_journal()
+    restored = _sessions.logout_endpoint(context)
     if _sessions.logout(context):
         warnings = _sessions.logout_environment_warnings(context)
-        data: dict[str, Any] = {"profile": context.profile, "changed": True}
+        data: dict[str, Any] = {
+            "profile": context.profile,
+            "changed": True,
+            "credentials": restored.as_dict(),
+        }
         if warnings:
             data["warnings"] = list(warnings)
         return _configs.Result(
@@ -1830,9 +1910,26 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
             ),
             data=data,
         )
-    os.environ["AWS_SHARED_CREDENTIALS_FILE"] = str(context.credentials_path)
-    os.environ["AWS_CONFIG_FILE"] = str(context.config_path)
+    credentials = context.credential_source
     legacy_active = context.storage_path.exists()
+    if legacy_active and not _configs.json_output_enabled():
+        print(  # noqa: T201
+            "\n".join(
+                _credential_source.write_lines(
+                    _sessions.LOGOUT_ACTION,
+                    credentials,
+                    files=("credentials",),
+                    preposition="in",
+                )
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    # The legacy restore reads and writes the resolved files directly, so the
+    # process environment is never modified (it previously leaked
+    # AWS_SHARED_CREDENTIALS_FILE/AWS_CONFIG_FILE into later commands). The context
+    # must not be re-resolved inside an environment() binding, which hides
+    # AWS_PROFILE, so stale-selector warnings also use the real environment.
     _aws.logout(context)
     changed = legacy_active
     warnings = (
@@ -1842,7 +1939,11 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
         if changed
         else ()
     )
-    data = {"profile": context.profile, "changed": changed}
+    data = {
+        "profile": context.profile,
+        "changed": changed,
+        "credentials": credentials.as_dict(),
+    }
     if warnings:
         data["warnings"] = list(warnings)
     return _configs.Result(
@@ -1855,7 +1956,13 @@ def _run_logout(context: _configs.Context) -> _configs.Result:
                 )
             )
             if changed
-            else f"No Hacksaws-managed login state found for profile {context.profile}."
+            else "\n".join(
+                _credential_source.write_lines(
+                    "No Hacksaws-managed login state found",
+                    credentials,
+                    preposition="in",
+                )
+            )
         ),
         data=data,
         kind="info" if not changed else "success",
@@ -3137,18 +3244,30 @@ def _run_cache(args: argparse.Namespace) -> _configs.Result:
     return _configs.Result("CACHE_HELP", "Choose a cache action.", 2, "stderr")
 
 
+def _profile_region_where(value: dict[str, Any]) -> str:
+    """Name a region command's profile by logical location, else its config file."""
+    if value.get("location"):
+        return f"{value['location']}:{value['profile']}"
+    config = Path(str(value["credentials"]["config_file"]))
+    return f"{_credential_source.display_path(config)}:{value['profile']}"
+
+
 def _run_profile(args: argparse.Namespace) -> _configs.Result:
     if args.profile_action == "region":
         action = args.profile_region_action
         if action == "get":
             value = _sessions.profile_region_get(args)
+            where = _profile_region_where(value)
             message = (
                 json.dumps(value, indent=2)
                 if args.json
-                else (
-                    f"{value['location']}:{value['profile']} uses {value['region']}."
-                    if value["region"]
-                    else f"{value['location']}:{value['profile']} has no stored region."
+                else "\n".join(
+                    (
+                        *_sessions.profile_region_lines(value, "Reading region"),
+                        f"{where} uses {value['region']}."
+                        if value["region"]
+                        else f"{where} has no stored region.",
+                    )
                 )
             )
             return _configs.Result(
@@ -3156,15 +3275,16 @@ def _run_profile(args: argparse.Namespace) -> _configs.Result:
             )
         if action in {"set", "clear"}:
             value = _sessions.profile_region_change(args, clear=action == "clear")
+            where = _profile_region_where(value)
             if args.json:
                 message = json.dumps(value, indent=2)
             elif value["changed"]:
                 verb = "Cleared" if action == "clear" else f"Set {value['region']} on"
-                message = f"{verb} {value['location']}:{value['profile']}."
+                message = f"{verb} {where}."
                 if value["warnings"]:
                     message += "\nWarning: " + " ".join(value["warnings"])
             else:
-                message = f"{value['location']}:{value['profile']} already " + (
+                message = f"{where} already " + (
                     "has no stored region."
                     if value["region"] is None
                     else f"uses {value['region']}."
@@ -4154,23 +4274,20 @@ def _console_main_invocation(
         return _configs.Result(
             "ACCESS_TYPE_HELP", "Not enough arguments.", 2, "stderr"
         ).echo()
-    if (
-        namespace.access_type == "mfa"
-        and namespace.action in {"login", "in"}
-        and namespace.target
-        and namespace.profile
-        and namespace.mfa_code is None
-    ):
-        namespace.mfa_code = namespace.profile
-        namespace.profile = None
+    mfa_login = namespace.access_type == "mfa" and namespace.action in {"login", "in"}
+    mfa_error = None
+    if mfa_login:
+        try:
+            _assign_mfa_positionals(namespace)
+        except _UsageError as error:
+            mfa_error = str(error)
     if history_handle is not None:
         _history.call_safely(_history.enrich, history_handle, namespace)
-    if namespace.access_type == "mfa" and namespace.action in {"login", "in"}:
+    if mfa_login:
         missing_code = namespace.mfa_code is None and not bool(
             getattr(namespace, "mfa_code_stdin", False)
         )
-        missing_source = namespace.profile is None and not namespace.target
-        if missing_source or (missing_code and (use_json or not sys.stdin.isatty())):
+        if mfa_error or (missing_code and (use_json or not sys.stdin.isatty())):
             usage = parser.format_usage().strip()
             if not use_json:
                 parser.print_usage(sys.stderr)
@@ -4184,7 +4301,13 @@ def _console_main_invocation(
                 )
             return _configs.Result(
                 "ARGUMENT_ERROR",
-                "the following arguments are required: PROFILE CODE or +TARGET CODE.",
+                mfa_error
+                or (
+                    "the following arguments are required: CODE "
+                    "(usage: hacksaws mfa login [PROFILE | +TARGET] CODE; PROFILE "
+                    "defaults to AWS_PROFILE, then AWS_DEFAULT_PROFILE, else "
+                    "'default')."
+                ),
                 2,
                 "stderr",
                 {"usage": usage} if use_json else None,

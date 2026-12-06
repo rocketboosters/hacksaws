@@ -1285,10 +1285,11 @@ def dispatch(args: argparse.Namespace) -> _configs.Result:  # noqa: C901, PLR091
         if normalize is not None:
             normalize(args)
     context = IamCommandContext.create(args)
-    for adapter in candidates:
-        result = adapter.dispatch(args, context)
-        if result is not None:
-            return with_credentials(result, context)
+    with _credential_source.confirming(getattr(context, "credential_source", None)):
+        for adapter in candidates:
+            result = adapter.dispatch(args, context)
+            if result is not None:
+                return with_credentials(result, context)
     return _configs.Result(
         "IAM_LEAF_HELP",
         f"No {args.iam_action} command adapter is installed.",

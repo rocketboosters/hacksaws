@@ -26,6 +26,7 @@ from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
 from hacksaws import _audit
+from hacksaws import _credential_source
 from hacksaws import _duration as duration_parser
 from hacksaws import _iam_managed_policies as managed
 from hacksaws import _iam_policy_cli as policy_cli
@@ -1226,8 +1227,9 @@ def _confirm_plan(args: argparse.Namespace, plan: roles.MutationPlan) -> bool:
         role_name = plan.resources[0].rsplit("/", maxsplit=1)[-1]
         accepted = (
             _input(
-                f"{_preview(plan)}\nType the role name {role_name!r} to confirm the "
-                "irreversible delete commit: "
+                _credential_source.confirmation_header()
+                + f"{_preview(plan)}\nType the role name {role_name!r} to confirm "
+                "the irreversible delete commit: "
             ).strip()
             == role_name
         )
@@ -1236,7 +1238,10 @@ def _confirm_plan(args: argparse.Namespace, plan: roles.MutationPlan) -> bool:
         )
         return accepted
     accepted = (
-        _input(f"{_preview(plan)}\nType 'yes' to apply this exact plan: ").strip()
+        _input(
+            _credential_source.confirmation_header()
+            + f"{_preview(plan)}\nType 'yes' to apply this exact plan: "
+        ).strip()
         == "yes"
     )
     _audit.note_confirmation("exact-yes", "accepted" if accepted else "declined")
@@ -1654,7 +1659,13 @@ def _confirm_exact(action: str, expected: str, *, yes: bool) -> bool:
         return True
     if not sys.stdin.isatty():
         return False
-    return _input(f"{action}. Type {expected!r} to confirm: ").strip() == expected
+    return (
+        _input(
+            _credential_source.confirmation_header()
+            + f"{action}. Type {expected!r} to confirm: "
+        ).strip()
+        == expected
+    )
 
 
 def _looks_like_file(value: str) -> bool:

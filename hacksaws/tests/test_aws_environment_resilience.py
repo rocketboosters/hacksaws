@@ -238,9 +238,12 @@ def test_logout_does_not_warn_when_selected_profile_is_restored(
 @pytest.mark.parametrize(
     ("default_profile", "profile", "warning_variable"),
     [
-        ("other", "dev", None),
-        ("dev", "other", "AWS_DEFAULT_PROFILE"),
+        # Hacksaws resolves AWS_PROFILE before AWS_DEFAULT_PROFILE, so the warning
+        # names only the selector the next command would actually honor.
+        ("other", "dev", "AWS_PROFILE"),
+        ("dev", "other", None),
         ("  ", "dev", "AWS_PROFILE"),
+        ("dev", "  ", "AWS_DEFAULT_PROFILE"),
     ],
 )
 def test_stale_profile_warning_uses_effective_selector_precedence(

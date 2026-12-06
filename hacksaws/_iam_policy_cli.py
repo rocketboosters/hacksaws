@@ -33,6 +33,7 @@ from botocore.exceptions import ClientError
 from rich.console import Console
 
 from hacksaws import _configs
+from hacksaws import _credential_source
 from hacksaws import _iam_recovery
 from hacksaws import _output
 from hacksaws import _policies
@@ -1738,7 +1739,12 @@ def _confirm(args: argparse.Namespace, prompt: str) -> bool:
     ):
         return False
     return (
-        input(f"{prompt}\n\nType exactly 'yes' to continue:\n> ").strip().casefold()
+        input(
+            _credential_source.confirmation_header()
+            + f"{prompt}\n\nType exactly 'yes' to continue:\n> "
+        )
+        .strip()
+        .casefold()
         == "yes"
     )
 
@@ -1751,7 +1757,10 @@ def _confirm_exact(args: argparse.Namespace, prompt: str, expected: str) -> bool
     ):
         return False
     return (
-        input(f"{prompt}\n\nType exactly {expected!r} to continue:\n> ").strip()
+        input(
+            _credential_source.confirmation_header()
+            + f"{prompt}\n\nType exactly {expected!r} to continue:\n> "
+        ).strip()
         == expected
     )
 
@@ -2484,7 +2493,9 @@ def _execute_plan(
                 },
             )
         answer = input(
-            review + "\n\nType exactly 'yes' to apply this plan:\n> "
+            _credential_source.confirmation_header()
+            + review
+            + "\n\nType exactly 'yes' to apply this plan:\n> "
         ).strip()
         if answer.casefold() != "yes":
             return _configs.Result(
@@ -3180,7 +3191,11 @@ def _delete(
                 },
             )
         if (
-            input(review + f"\n\nType exactly {policy.name!r} to delete:\n> ").strip()
+            input(
+                _credential_source.confirmation_header()
+                + review
+                + f"\n\nType exactly {policy.name!r} to delete:\n> "
+            ).strip()
             != policy.name
         ):
             return _configs.Result(
@@ -3444,7 +3459,11 @@ def _ownership(
                 },
             )
         if (
-            input(review + "\n\nType exactly 'yes' to apply this plan:\n> ")
+            input(
+                _credential_source.confirmation_header()
+                + review
+                + "\n\nType exactly 'yes' to apply this plan:\n> "
+            )
             .strip()
             .casefold()
             != "yes"

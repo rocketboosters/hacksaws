@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
@@ -18,6 +17,7 @@ from hacksaws import _output
 if TYPE_CHECKING:
     import argparse
     from collections.abc import Mapping
+    from pathlib import Path
 
     from hacksaws import _credential_source
 
@@ -65,22 +65,28 @@ class OperationalError(Exception):
 class Context:
     """Inputs and derived file locations for a login, logout, or ECR invocation.
 
-    ``profile`` and ``aws_directory`` keep the explicit-selector semantics used by
-    the login and write paths (an omitted profile means ``default``). Use
-    :attr:`credential_source` for the shared, secret-free credential descriptor.
+    Every location is resolved through the shared credential-source resolver
+    with write-command semantics (see
+    :func:`hacksaws._credential_source.resolve_write`): an explicit profile,
+    folder (``--directory`` or ``-n/--name``), or saved target wins, then
+    ``AWS_PROFILE``/``AWS_DEFAULT_PROFILE`` and ``AWS_CONFIG_FILE``/
+    ``AWS_SHARED_CREDENTIALS_FILE``, then ``~/.aws``. An unselected profile is
+    the labelled ``default`` fallback, never the ambient provider chain.
     """
 
     args: argparse.Namespace
 
     @property
-    def profile(self) -> str:
-        """Return the AWS profile name for this invocation."""
+    def credential_source(self) -> _credential_source.CredentialSource:
+        """Return the secret-free credential descriptor for this invocation."""
         from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
 
-        return (
-            _credential_source.normalize_profile(getattr(self.args, "profile", None))
-            or "default"
-        )
+        return _credential_source.resolve_write(self.args)
+
+    @property
+    def profile(self) -> str:
+        """Return the AWS profile name for this invocation."""
+        return self.credential_source.profile_name
 
     @property
     def container_engine(self) -> ContainerEngine:
@@ -91,36 +97,18 @@ class Context:
 
     @property
     def aws_directory(self) -> Path:
-        """Return the directory containing AWS configuration and credentials."""
-        account_name = cast("str | None", getattr(self.args, "aws_account_name", None))
-        if account_name:
-            from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
-
-            return _credential_source.location_directory(account_name)
-        configured_directory = cast("str", getattr(self.args, "directory", "~/.aws"))
-        return Path(configured_directory).expanduser().absolute()
-
-    @property
-    def credential_source(self) -> _credential_source.CredentialSource:
-        """Return the shared credential descriptor bound to this context's folder."""
-        from hacksaws import _credential_source  # noqa: PLC0415 - import cycle
-
-        account_name = cast("str | None", getattr(self.args, "aws_account_name", None))
-        return _credential_source.for_directory(
-            self.profile,
-            self.aws_directory,
-            directory_source="--location" if account_name else "--directory",
-        )
+        """Return the folder holding the credentials file (the session folder)."""
+        return self.credential_source.credentials_file.parent
 
     @property
     def credentials_path(self) -> Path:
         """Return the AWS shared credentials file path."""
-        return self.aws_directory / "credentials"
+        return self.credential_source.credentials_file
 
     @property
     def config_path(self) -> Path:
         """Return the AWS config file path."""
-        return self.aws_directory / "config"
+        return self.credential_source.config_file
 
     @property
     def storage_path(self) -> Path:

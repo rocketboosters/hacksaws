@@ -670,7 +670,9 @@ def test_original_file_reconstructs_only_persistent_managed_section(
     }
     _state.save_sessions({key: session})
 
-    reconstructed = _sessions._original_file(config, "dev")
+    reconstructed = _sessions._original_file(
+        config, "dev", directory=config.parent, kind="config"
+    )
     assert reconstructed is not None
     assert b"temporary-browser-session" not in reconstructed
     assert b"region = us-west-2" in reconstructed
@@ -681,7 +683,9 @@ def test_original_file_reconstructs_only_persistent_managed_section(
         "values": {},
     }
     _state.save_sessions({key: session})
-    absent = _sessions._original_file(config, "dev")
+    absent = _sessions._original_file(
+        config, "dev", directory=config.parent, kind="config"
+    )
     assert absent is not None
     assert b"profile dev" not in absent
     assert b"profile untouched" in absent
@@ -692,7 +696,7 @@ def test_original_file_reconstructs_only_persistent_managed_section(
     }
     _state.save_sessions({key: session})
     with pytest.raises(_configs.OperationalError, match="original section values"):
-        _sessions._original_file(config, "dev")
+        _sessions._original_file(config, "dev", directory=config.parent, kind="config")
 
 
 def test_logout_exclusions_resolve_saved_target_directory_and_location_forms(

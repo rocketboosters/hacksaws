@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import configparser
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import fnmatch
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 import uuid
 import zipfile
 from contextlib import contextmanager
@@ -45,7 +47,9 @@ from hacksaws import _session_save
 from hacksaws import _state
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
 _AWS_VERSION = re.compile(r"aws-cli/(\d+)\.(\d+)\.(\d+)")
 _CONFLICTING_ENV = {
@@ -408,6 +412,108 @@ def _remove_browser_cache_claim(
     return None
 
 
+_FILE_LAYOUTS: contextvars.ContextVar[dict[Path, tuple[Path, Path]] | None] = (
+    contextvars.ContextVar("hacksaws_aws_file_layouts", default=None)
+)
+"""Session folder -> (credentials file, config file) for non-standard layouts.
+
+A managed session is keyed by its credentials file's folder and profile, so
+``~/.aws/credentials`` keeps the historical ``~/.aws::PROFILE`` key. When
+``AWS_SHARED_CREDENTIALS_FILE`` / ``AWS_CONFIG_FILE`` (or a saved session record)
+place the files elsewhere, the command registers that pairing here for its
+duration and every folder-based helper reads and writes the registered files.
+Unregistered folders keep the ``FOLDER/credentials`` and ``FOLDER/config`` layout.
+"""
+
+
+def _credentials_file(directory: Path) -> Path:
+    """Return the credentials file used for one session folder."""
+    layout = (_FILE_LAYOUTS.get() or {}).get(Path(directory).absolute())
+    return layout[0] if layout else directory / "credentials"
+
+
+def _config_file(directory: Path) -> Path:
+    """Return the config file used for one session folder."""
+    layout = (_FILE_LAYOUTS.get() or {}).get(Path(directory).absolute())
+    return layout[1] if layout else directory / "config"
+
+
+def _aws_file(directory: Path, kind: str) -> Path:
+    """Return the ``credentials`` or ``config`` file used for one session folder."""
+    return _config_file(directory) if kind == "config" else _credentials_file(directory)
+
+
+@contextmanager
+def _layout_scope() -> Iterator[None]:
+    """Open one command-wide file-layout registry unless one is already open."""
+    if _FILE_LAYOUTS.get() is not None:
+        yield
+        return
+    token = _FILE_LAYOUTS.set({})
+    try:
+        yield
+    finally:
+        _FILE_LAYOUTS.reset(token)
+
+
+def _scoped[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Run one public workflow inside a file-layout registry scope."""
+
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        with _layout_scope():
+            return function(*args, **kwargs)
+
+    wrapper.__name__ = function.__name__
+    wrapper.__qualname__ = function.__qualname__
+    wrapper.__doc__ = function.__doc__
+    wrapper.__wrapped__ = function  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _register_files(credentials: Path, config: Path) -> Path:
+    """Register one credentials/config pairing and return its session folder."""
+    credentials = Path(credentials).expanduser().absolute()
+    config = Path(config).expanduser().absolute()
+    directory = credentials.parent
+    layouts = _FILE_LAYOUTS.get()
+    standard = (directory / "credentials", directory / "config")
+    existing = (layouts or {}).get(directory)
+    if (existing or standard) == (credentials, config):
+        return directory
+    if layouts is None:
+        raise RuntimeError("Split AWS file layouts require an active command scope.")
+    if existing is not None:
+        raise _configs.OperationalError(
+            f"AWS folder {directory} cannot use both {existing[0]} with "
+            f"{existing[1]} and {credentials} with {config} in one command."
+        )
+    layouts[directory] = (credentials, config)
+    return directory
+
+
+def _register_source(source: _credential_source.CredentialSource) -> Path:
+    """Register a resolved endpoint's files and return its session folder."""
+    return _register_files(source.credentials_file, source.config_file)
+
+
+def _register_session_files(record: object) -> None:
+    """Register the file pairing a managed session record was written with."""
+    if not isinstance(record, dict):
+        return
+    credentials = record.get("credentials_file")
+    config = record.get("config_file")
+    if isinstance(credentials, str) and isinstance(config, str):
+        _register_files(Path(credentials), Path(config))
+
+
+def _layout_metadata(directory: Path) -> dict[str, str]:
+    """Return persisted file paths for a non-standard session-folder layout."""
+    layout = (_FILE_LAYOUTS.get() or {}).get(Path(directory).absolute())
+    if layout is None:
+        return {}
+    return {"credentials_file": str(layout[0]), "config_file": str(layout[1])}
+
+
 def _read_ini(path: Path) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(interpolation=None)
     if path.exists():
@@ -479,7 +585,7 @@ def _section_backup(
         ("credentials", "credentials", False),
         ("config", "config", True),
     ):
-        path = destination / filename
+        path = _aws_file(destination, filename)
         section = _section(profile, config=is_config)
         previous_item = previous_sections.get(kind)
         if original_override and kind in original_override:
@@ -527,50 +633,149 @@ def _identity(session: Any, *, label: str) -> tuple[str, str, str]:
     return account, _partition(arn), arn
 
 
-def _paths(args: Any) -> tuple[Path, str, Path, str]:
-    """Resolve secure preset or raw source/destination."""
+@dataclasses.dataclass(frozen=True)
+class _Endpoints:
+    """Resolved source and destination of one login or write command."""
+
+    source: _credential_source.CredentialSource
+    destination: _credential_source.CredentialSource
+
+    @property
+    def source_dir(self) -> Path:
+        """Return the source session folder (its credentials file's folder)."""
+        return self.source.credentials_file.parent
+
+    @property
+    def source_profile(self) -> str:
+        """Return the source profile name."""
+        return self.source.profile_name
+
+    @property
+    def destination_dir(self) -> Path:
+        """Return the destination session folder (its credentials file's folder)."""
+        return self.destination.credentials_file.parent
+
+    @property
+    def destination_profile(self) -> str:
+        """Return the destination profile name."""
+        return self.destination.profile_name
+
+    def descriptor(self) -> dict[str, Any]:
+        """Return secret-free JSON descriptors for the written endpoint and source."""
+        data: dict[str, Any] = {"credentials": self.destination.as_dict()}
+        if self.source != self.destination:
+            data["sourceCredentials"] = self.source.as_dict()
+        return data
+
+    def lines(self, action: str, **options: Any) -> tuple[str, ...]:
+        """Return the human destination block for one write action."""
+        return _credential_source.write_lines(
+            action, self.destination, source=self.source, **options
+        )
+
+
+def _endpoints(args: Any) -> _Endpoints:
+    """Resolve both endpoints and register their file layouts for this command."""
+    endpoints = _resolve_endpoints(args)
+    _register_source(endpoints.source)
+    _register_source(endpoints.destination)
+    return endpoints
+
+
+def _resolve_endpoints(args: Any) -> _Endpoints:
+    """Resolve the source and destination with the shared write precedence.
+
+    The source follows :func:`hacksaws._credential_source.resolve_write`
+    (argument or flag > saved target > environment > ``~/.aws`` and a labelled
+    ``default`` fallback). The destination is the target's destination, ``--to``,
+    or ``--to-directory``/``--to-profile``, else the source itself.
+    """
+    source = _credential_source.resolve_write(args)
+    destination = source
     if getattr(args, "target", None):
-        data = _state.load_config()
-        target_name = args.target.lstrip("+")
-        _, target = _state.get_resource(data, "target", target_name)
-        source_dir = (
-            Path(target["source_directory"])
-            if target.get("source_directory")
-            else _state.aws_directory(target.get("source_location"))
+        target_name, target = _state.get_resource(
+            _state.load_config(), "target", str(args.target).lstrip("+")
         )
-        source_profile = _normalize_profile(target.get("source_profile"))
-        if target.get("destination_directory"):
-            destination_dir = Path(target["destination_directory"])
-        elif target.get("destination_location"):
-            destination_dir = _state.aws_directory(target["destination_location"])
-        else:
-            destination_dir = source_dir
-        destination_profile = _normalize_profile(
-            target.get("destination_profile", source_profile)
+        saved_profile = _credential_source.normalize_profile(
+            target.get("destination_profile")
         )
-        return source_dir, source_profile, destination_dir, destination_profile
-    source = Path(args.directory).expanduser().absolute()
-    profile = _normalize_profile(args.profile)
-    if getattr(args, "aws_account_name", None):
-        source = _state.aws_directory(args.aws_account_name)
-    if getattr(args, "to", None):
-        location, separator, destination_profile = args.to.partition(":")
+        destination_profile = saved_profile or source.profile_name
+        profile_source: _credential_source.ProfileSource = (
+            "target" if saved_profile else source.profile_source
+        )
+        if target.get("destination_directory") or target.get("destination_location"):
+            folder = (
+                Path(str(target["destination_directory"]))
+                if target.get("destination_directory")
+                else _credential_source.location_directory(
+                    str(target["destination_location"])
+                )
+            )
+            destination = _credential_source.for_directory(
+                destination_profile,
+                folder,
+                profile_source=profile_source,
+                directory_source="target",
+                target=target_name,
+            )
+        elif saved_profile:
+            destination = dataclasses.replace(
+                source, profile=saved_profile, profile_source="target"
+            )
+    elif getattr(args, "to", None):
+        location, separator, destination_profile = str(args.to).partition(":")
         if not separator or not destination_profile:
             raise _configs.OperationalError("--to must be LOCATION:PROFILE.")
-        return (
-            source,
-            profile,
-            _state.aws_directory(location),
+        destination = _credential_source.for_directory(
             _normalize_profile(destination_profile),
+            _credential_source.location_directory(location),
+            profile_source="--to",
+            directory_source="--to",
         )
-    if getattr(args, "to_directory", None):
-        return (
-            source,
-            profile,
-            Path(args.to_directory).expanduser().absolute(),
+    elif getattr(args, "to_directory", None):
+        destination = _credential_source.for_directory(
             _normalize_profile(args.to_profile),
+            Path(args.to_directory),
+            profile_source="--to-profile",
+            directory_source="--to-directory",
         )
-    return source, profile, source, profile
+    return _Endpoints(source, destination)
+
+
+def _paths(args: Any) -> tuple[Path, str, Path, str]:
+    """Return source folder/profile and destination folder/profile for ``args``."""
+    endpoints = _endpoints(args)
+    return (
+        endpoints.source_dir,
+        endpoints.source_profile,
+        endpoints.destination_dir,
+        endpoints.destination_profile,
+    )
+
+
+def _announce(args: Any, lines: tuple[str, ...]) -> None:
+    """Show once, before any write, which files a command will change.
+
+    Text output only; JSON results carry the same descriptor in ``credentials``.
+    """
+    if getattr(args, "_destination_announced", False):
+        return
+    args._destination_announced = True
+    if lines and not _configs.json_output_enabled():
+        print("\n".join(lines), file=sys.stderr, flush=True)  # noqa: T201
+
+
+_LOGIN_ACTIONS = {
+    "mfa": "Writing MFA session",
+    "browser": "Writing browser login",
+    "assume": "Writing assumed-role credentials",
+}
+
+
+def announce_login_destination(context: _configs.Context, kind: str) -> None:
+    """Show a login destination early, such as before an interactive MFA prompt."""
+    lines = _resolve_endpoints(context.args).lines(_LOGIN_ACTIONS[kind])
+    _announce(context.args, lines)
 
 
 def _normalize_profile(value: object) -> str:
@@ -704,7 +909,7 @@ def _configured_role_before_auth(args: Any) -> str | None:
 
 def _profile_region(directory: Path, profile: str) -> str | None:
     """Read one physical AWS profile region without invoking provider precedence."""
-    parser = _read_ini(directory / "config")
+    parser = _read_ini(_config_file(directory))
     section = _section(profile, config=True)
     value = parser.get(section, "region", fallback="").strip()
     return value or None
@@ -1221,8 +1426,8 @@ def _record(
     key = f"{destination.absolute()}::{profile}"
     previous = previous_override or sessions.get(key)
     destination_paths = {
-        (destination / "credentials").absolute(),
-        (destination / "config").absolute(),
+        _credentials_file(destination).absolute(),
+        _config_file(destination).absolute(),
     }
     destination_backup = [
         item
@@ -1271,6 +1476,7 @@ def _record(
     sessions[key] = {
         **metadata,
         "destination": str(destination.absolute()),
+        **_layout_metadata(destination),
         "profile": profile,
         "auth_method": method,
         "started_at": _state.iso_now(),
@@ -1290,12 +1496,13 @@ def _record(
     _state.save_sessions(sessions)
 
 
-def _original_file(path: Path, profile: str) -> bytes | None:
+def _original_file(
+    path: Path, profile: str, *, directory: Path, kind: str
+) -> bytes | None:
     """Read an active session's original file snapshot when this is its destination."""
-    key = f"{path.parent.absolute()}::{profile}"
+    key = f"{directory.absolute()}::{profile}"
     session = _state.load_sessions().get(key)
     if session:
-        kind = "config" if path.name == "config" else "credentials"
         section_item = session.get("section_backup", {}).get(kind)
         if isinstance(section_item, dict) and isinstance(
             section_item.get("original"), dict
@@ -1345,15 +1552,18 @@ def _persistent_source(
     source_dir: Path, profile: str, *, region_name: str | None = None
 ) -> tuple[Any, configparser.ConfigParser, Path | None, dict[str, str]]:
     """Choose managed original, legacy backup, then live static credentials."""
-    credentials_path = source_dir / "credentials"
-    config_path = source_dir / "config"
+    credentials_path = _credentials_file(source_dir)
+    config_path = _config_file(source_dir)
     key = f"{source_dir.absolute()}::{profile}"
     managed = _state.load_sessions().get(key)
     legacy_path = source_dir / f"{profile}.store.credentials"
     candidates: list[tuple[str, dict[str, str]]] = []
     if managed:
         parser = _parser_from_bytes(
-            _original_file(credentials_path, profile), credentials_path
+            _original_file(
+                credentials_path, profile, directory=source_dir, kind="credentials"
+            ),
+            credentials_path,
         )
         if profile in parser:
             candidates.append(("managed original", dict(parser[profile].items())))
@@ -1378,7 +1588,10 @@ def _persistent_source(
         except _configs.OperationalError as error:
             errors.append(error)
             continue
-        config = _parser_from_bytes(_original_file(config_path, profile), config_path)
+        config = _parser_from_bytes(
+            _original_file(config_path, profile, directory=source_dir, kind="config"),
+            config_path,
+        )
         section = _section(profile, config=True)
         region = region_name or config.get(section, "region", fallback=None)
         return (
@@ -1452,10 +1665,14 @@ def _mfa_session(
     )
 
 
+@_scoped
 def mfa_login(context: _configs.Context) -> _configs.Result:
     """Authenticate with MFA and transactionally persist only the final tier."""
     args = context.args
-    source_dir, source_profile, destination_dir, destination_profile = _paths(args)
+    endpoints = _endpoints(args)
+    source_dir, source_profile = endpoints.source_dir, endpoints.source_profile
+    destination_dir = endpoints.destination_dir
+    destination_profile = endpoints.destination_profile
     region = _resolve_session_region(
         args,
         source_directory=source_dir,
@@ -1502,12 +1719,13 @@ def mfa_login(context: _configs.Context) -> _configs.Result:
         else None
     )
     journal_paths = [
-        destination_dir / "credentials",
-        destination_dir / "config",
+        _credentials_file(destination_dir),
+        _config_file(destination_dir),
         _state.sessions_path(),
     ]
     if migrate_legacy:
         journal_paths.append(migrate_legacy)
+    _announce(args, endpoints.lines(_LOGIN_ACTIONS["mfa"]))
     journal = _begin(journal_paths)
     ecr_registries = []
     try:
@@ -1555,12 +1773,12 @@ def mfa_login(context: _configs.Context) -> _configs.Result:
                 "expires_at": None,
             }
         _save_credentials(
-            destination_dir / "credentials", destination_profile, credentials
+            _credentials_file(destination_dir), destination_profile, credentials
         )
         _copy_region(
-            source_dir / "config",
+            _config_file(source_dir),
             source_profile,
-            destination_dir / "config",
+            _config_file(destination_dir),
             destination_profile,
             _region_to_persist(region),
         )
@@ -1596,7 +1814,11 @@ def mfa_login(context: _configs.Context) -> _configs.Result:
         _rollback(journal)
         raise
     return _finish_session_save(
-        _configs.Result("MFA_LOGIN", f"Logged into profile {destination_profile}"),
+        _configs.Result(
+            "MFA_LOGIN",
+            f"Logged into profile {destination_profile}",
+            data=endpoints.descriptor(),
+        ),
         plan=save_plan,
         accounts=save_accounts,
         discovery_error=save_discovery_error,
@@ -1652,16 +1874,29 @@ def _native_login_cache() -> Path:
     return Path.home() / ".aws" / "login" / "cache"
 
 
+def _scrubbed_keys(environ: Mapping[str, str]) -> set[str]:
+    """Return inherited variables that must never steer a login's profile."""
+    return (
+        _CONFLICTING_ENV
+        | set(_credential_source.AMBIENT_CREDENTIAL_KEYS)
+        | {key for key in environ if key.startswith(_credential_source.ENDPOINT_PREFIX)}
+    )
+
+
 def _clean_env(
     config: Path | None = None,
     credentials: Path | None = None,
     login_cache: Path | None = None,
 ) -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in _aws_env.normalized_aws_environment(os.environ).items()
-        if key not in _CONFLICTING_ENV
-    }
+    """Return a subprocess environment bound to explicit files, never ambient keys.
+
+    Inherited profile selectors, ambient credential providers, and endpoint
+    overrides are removed, matching the shared credential-source contract.
+    """
+    normalized = _aws_env.normalized_aws_environment(os.environ)
+    scrubbed = _scrubbed_keys(normalized)
+    env = {key: value for key, value in normalized.items() if key not in scrubbed}
+    env["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] = "true"
     if config:
         env["AWS_CONFIG_FILE"] = str(config)
     if credentials:
@@ -1675,14 +1910,23 @@ def _clean_env(
 def _aws_environment(
     config: Path, credentials: Path, login_cache: Path
 ) -> Iterator[None]:
-    """Temporarily scrub inherited AWS identity/path variables for one staging area."""
-    keys = _CONFLICTING_ENV | set(_aws_env.blank_aws_environment_keys(os.environ))
+    """Temporarily bind boto3 to one profile's files and restore exactly.
+
+    Inherited profile, ambient-credential, and endpoint variables are scrubbed
+    so only the explicitly named profile in these files can supply credentials.
+    """
+    keys = (
+        _scrubbed_keys(os.environ)
+        | set(_aws_env.blank_aws_environment_keys(os.environ))
+        | {"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"}
+    )
     previous = {key: os.environ.get(key) for key in keys}
     for key in keys:
         os.environ.pop(key, None)
     os.environ["AWS_CONFIG_FILE"] = str(config)
     os.environ["AWS_SHARED_CREDENTIALS_FILE"] = str(credentials)
     os.environ["AWS_LOGIN_CACHE_DIRECTORY"] = str(login_cache)
+    os.environ["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] = "true"
     try:
         yield
     finally:
@@ -1726,11 +1970,15 @@ def _aws_login(
         raise _configs.OperationalError(f"AWS browser login failed: {error}") from error
 
 
+@_scoped
 def browser_login(context: _configs.Context) -> _configs.Result:
     """Run AWS-native browser login or isolate it before a role boundary."""
     _require_browser_runtime()
     args = context.args
-    source_dir, source_profile, destination_dir, destination_profile = _paths(args)
+    endpoints = _endpoints(args)
+    source_dir, source_profile = endpoints.source_dir, endpoints.source_profile
+    destination_dir = endpoints.destination_dir
+    destination_profile = endpoints.destination_profile
     # Determine role from config without requiring caller identity first.
     configured_role = _configured_role_before_auth(args)
     _require_concrete_role(args, configured_role)
@@ -1755,12 +2003,13 @@ def browser_login(context: _configs.Context) -> _configs.Result:
         destination_profile=destination_profile,
         region=region.canonical,
     )
+    _announce(args, endpoints.lines(_LOGIN_ACTIONS["browser"]))
     if not has_boundary:
         native_cache = _native_login_cache()
         journal = _begin(
             [
-                destination_dir / "config",
-                destination_dir / "credentials",
+                _config_file(destination_dir),
+                _credentials_file(destination_dir),
                 _state.sessions_path(),
             ]
         )
@@ -1772,8 +2021,8 @@ def browser_login(context: _configs.Context) -> _configs.Result:
                     destination_dir, destination_profile, {}, region.canonical
                 )
             _aws_login(
-                destination_dir / "config",
-                destination_dir / "credentials",
+                _config_file(destination_dir),
+                _credentials_file(destination_dir),
                 destination_profile,
                 remote=args.remote,
                 login_cache=native_cache,
@@ -1781,19 +2030,19 @@ def browser_login(context: _configs.Context) -> _configs.Result:
             )
             login_completed = True
             initial_lineage = _browser_cache_lineage(
-                destination_dir / "config",
+                _config_file(destination_dir),
                 destination_profile,
                 native_cache,
             )
             _record_browser_cache_claim(
                 journal,
                 initial_lineage,
-                destination_dir / "config",
+                _config_file(destination_dir),
                 destination_profile,
             )
             with _aws_environment(
-                destination_dir / "config",
-                destination_dir / "credentials",
+                _config_file(destination_dir),
+                _credentials_file(destination_dir),
                 native_cache,
             ):
                 native = boto3.Session(
@@ -1808,7 +2057,7 @@ def browser_login(context: _configs.Context) -> _configs.Result:
                     source_partition=partition,
                 )
             lineage = _browser_cache_lineage(
-                destination_dir / "config",
+                _config_file(destination_dir),
                 destination_profile,
                 native_cache,
                 identity=(account, partition, principal),
@@ -1872,6 +2121,7 @@ def browser_login(context: _configs.Context) -> _configs.Result:
             _configs.Result(
                 "BROWSER_LOGIN",
                 f"AWS-native browser login active for profile {destination_profile}.",
+                data=endpoints.descriptor(),
             ),
             plan=save_plan,
             accounts=save_accounts,
@@ -1886,8 +2136,8 @@ def browser_login(context: _configs.Context) -> _configs.Result:
     staging_cache = staging / "login" / "cache"
     journal = _begin(
         [
-            destination_dir / "config",
-            destination_dir / "credentials",
+            _config_file(destination_dir),
+            _credentials_file(destination_dir),
             _state.sessions_path(),
         ]
     )
@@ -1967,20 +2217,20 @@ def browser_login(context: _configs.Context) -> _configs.Result:
                 boundary_name=boundary_name,
             )
         _save_credentials(
-            destination_dir / "credentials", destination_profile, credentials
+            _credentials_file(destination_dir), destination_profile, credentials
         )
         _copy_region(
             staging_config,
             source_profile,
-            destination_dir / "config",
+            _config_file(destination_dir),
             destination_profile,
             _region_to_persist(region),
         )
-        config = _read_ini(destination_dir / "config")
+        config = _read_ini(_config_file(destination_dir))
         section = _section(destination_profile, config=True)
         if section in config:
             config[section].pop("login_session", None)
-            _write_ini(destination_dir / "config", config)
+            _write_ini(_config_file(destination_dir), config)
         metadata.update(
             source_account=source_account,
             source_partition=partition,
@@ -2015,6 +2265,7 @@ def browser_login(context: _configs.Context) -> _configs.Result:
         _configs.Result(
             "BROWSER_LOGIN",
             f"Bounded browser login active for profile {destination_profile}.",
+            data=endpoints.descriptor(),
         ),
         plan=save_plan,
         accounts=save_accounts,
@@ -2026,36 +2277,46 @@ def browser_login(context: _configs.Context) -> _configs.Result:
 
 def _profile_exists(directory: Path, profile: str) -> bool:
     """Return whether either AWS file already contains a profile section."""
-    credentials = _read_ini(directory / "credentials")
-    config = _read_ini(directory / "config")
+    credentials = _read_ini(_credentials_file(directory))
+    config = _read_ini(_config_file(directory))
     return profile in credentials or _section(profile, config=True) in config
 
 
 def _ambient_profile_exists(profile: str) -> bool:
-    """Return whether ambient AWS file selection still resolves one profile."""
-    config = Path(
-        _aws_env.aws_environment_value("AWS_CONFIG_FILE") or Path.home() / ".aws/config"
-    ).expanduser()
-    credentials = Path(
-        _aws_env.aws_environment_value("AWS_SHARED_CREDENTIALS_FILE")
-        or Path.home() / ".aws/credentials"
-    ).expanduser()
-    return profile in _read_ini(credentials) or _section(
+    """Return whether the environment's AWS files still define one profile.
+
+    Uses the shared resolver's file precedence (``AWS_CONFIG_FILE`` and
+    ``AWS_SHARED_CREDENTIALS_FILE``, else ``~/.aws``), exactly as the next
+    Hacksaws command would.
+    """
+    source = _credential_source.resolve(types.SimpleNamespace())
+    return profile in _read_ini(source.credentials_file) or _section(
         profile, config=True
-    ) in _read_ini(config)
+    ) in _read_ini(source.config_file)
 
 
 def stale_profile_environment_warnings(
     directory: Path, profile: str
 ) -> tuple[str, ...]:
-    """Explain ambient profile selectors left stale by a successful logout."""
+    """Explain an environment profile selector left pointing at a removed profile.
+
+    Login and write commands honor ``AWS_PROFILE`` (then ``AWS_DEFAULT_PROFILE``)
+    exactly like the shared resolver, so the warning names only the selector
+    that would actually win and only when the selected profile no longer exists
+    in the logout folder or the environment's AWS files.
+    """
     if _profile_exists(directory, profile) or _ambient_profile_exists(profile):
         return ()
     selected = next(
         (
             (variable, value)
-            for variable in ("AWS_DEFAULT_PROFILE", "AWS_PROFILE")
-            if (value := _aws_env.aws_environment_value(variable)) is not None
+            for variable in _credential_source.PROFILE_ENVIRONMENT_KEYS
+            if (
+                value := _credential_source.normalize_profile(
+                    _aws_env.aws_environment_value(variable)
+                )
+            )
+            is not None
         ),
         None,
     )
@@ -2065,8 +2326,9 @@ def stale_profile_environment_warnings(
     return (
         (
             f"{variable} still selects removed profile {profile!r} in the parent "
-            f"shell. Hacksaws cannot clear its parent shell; in PowerShell run "
-            f"`$env:{variable} = $null`."
+            "shell, so the next Hacksaws or AWS command will select it again. "
+            f"Hacksaws cannot clear its parent shell; run `unset {variable}` "
+            f"(POSIX shells) or `$env:{variable} = $null` (PowerShell)."
         ),
     )
 
@@ -2093,7 +2355,7 @@ def _legacy_source_backup(
 
 def _region_values(directory: Path, profile: str) -> dict[str, str]:
     """Capture only non-secret regional settings from an authenticated source."""
-    parser = _read_ini(directory / "config")
+    parser = _read_ini(_config_file(directory))
     section = _section(profile, config=True)
     if section not in parser:
         return {}
@@ -2111,7 +2373,7 @@ def _apply_region_values(
     explicit: str | None,
 ) -> None:
     """Apply login-compatible region/output inheritance to one profile section."""
-    parser = _read_ini(destination / "config")
+    parser = _read_ini(_config_file(destination))
     section = _section(profile, config=True)
     if section not in parser:
         parser.add_section(section)
@@ -2122,7 +2384,7 @@ def _apply_region_values(
             if key not in parser[section]:
                 parser[section][key] = value
     parser[section].pop("login_session", None)
-    _write_ini(destination / "config", parser)
+    _write_ini(_config_file(destination), parser)
 
 
 def _session_is_usable_source(session: dict[str, Any]) -> None:
@@ -2146,19 +2408,51 @@ def _session_is_usable_source(session: dict[str, Any]) -> None:
             )
 
 
-def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
-    """Resolve and validate an already-authenticated AssumeRole handoff."""
-    args = context.args
-    source, source_profile, destination, destination_profile = _paths(args)
+def _assume_endpoints(args: Any) -> _Endpoints:
+    """Resolve and register the AssumeRole source and destination endpoints.
+
+    The source falls back to ``AWS_PROFILE``/``AWS_DEFAULT_PROFILE`` and then the
+    labelled ``default`` profile when neither SOURCE nor a saved target is given.
+    A bare ``--to-profile`` (or positional DEST) stays in the source's files.
+    """
+    resolved = _resolve_endpoints(args)
+    destination = resolved.destination
     if (
         getattr(args, "to_profile", None)
         and not getattr(args, "to_directory", None)
         and not getattr(args, "to", None)
     ):
-        destination = source
-        destination_profile = _normalize_profile(args.to_profile)
-    source = source.absolute()
-    destination = destination.absolute()
+        destination = dataclasses.replace(
+            resolved.source,
+            profile=_normalize_profile(args.to_profile),
+            profile_source="--to-profile",
+        )
+    sessions = _state.load_sessions()
+    endpoints = _Endpoints(
+        *(
+            _with_recorded_files(
+                endpoint,
+                sessions.get(
+                    f"{endpoint.credentials_file.parent.absolute()}::"
+                    f"{endpoint.profile_name}"
+                ),
+            )
+            for endpoint in (resolved.source, destination)
+        )
+    )
+    _register_source(endpoints.source)
+    _register_source(endpoints.destination)
+    return endpoints
+
+
+def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
+    """Resolve and validate an already-authenticated AssumeRole handoff."""
+    args = context.args
+    endpoints = _assume_endpoints(args)
+    source = endpoints.source_dir.absolute()
+    source_profile = endpoints.source_profile
+    destination = endpoints.destination_dir.absolute()
+    destination_profile = endpoints.destination_profile
     region = _resolve_session_region(
         args,
         source_directory=source,
@@ -2258,7 +2552,7 @@ def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
     else:
         source_login_cache = _native_login_cache()
     with _aws_environment(
-        source / "config", source / "credentials", source_login_cache
+        _config_file(source), _credentials_file(source), source_login_cache
     ):
         authenticated = boto3.Session(
             profile_name=source_profile, region_name=region.canonical
@@ -2275,6 +2569,7 @@ def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
             "hacksaws assume requires a concrete --role, --boundary/--as, or bounded target."
         )
     return {
+        "endpoints": endpoints,
         "source": source,
         "source_profile": source_profile,
         "source_key": source_key,
@@ -2310,6 +2605,7 @@ def _assume_preflight(context: _configs.Context) -> dict[str, Any]:
 def _assume_public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Return a stable, secret-free preview of an AssumeRole handoff."""
     source_record = plan.get("source_record") or {}
+    endpoints = plan.get("endpoints")
     warnings = []
     if plan["same_key"] and not plan["explicit_self"]:
         warnings.append(
@@ -2360,6 +2656,7 @@ def _assume_public_plan(plan: dict[str, Any]) -> dict[str, Any]:
             "ecr": "keep" if plan["keep_ecr"] else "logout-after-commit",
             "replaceApproved": plan["replace"],
         },
+        **(endpoints.descriptor() if isinstance(endpoints, _Endpoints) else {}),
         "warnings": warnings,
     }
 
@@ -2455,6 +2752,7 @@ def _current_session_state(key: str) -> dict[str, Any]:
     return _session_record_state(_state.load_sessions().get(key))
 
 
+@_scoped
 def prepare_assume_role(context: _configs.Context) -> AssumeRolePlan:
     """Freeze a secret-safe AssumeRole plan for preview and later execution."""
     data = _assume_preflight(context)
@@ -2511,19 +2809,19 @@ def prepare_assume_role(context: _configs.Context) -> AssumeRolePlan:
         }
     data["source_expected"] = {
         "credentials": _section_state(
-            data["source"] / "credentials", data["source_profile"]
+            _credentials_file(data["source"]), data["source_profile"]
         ),
         "config": _section_state(
-            data["source"] / "config",
+            _config_file(data["source"]),
             _section(data["source_profile"], config=True),
         ),
     }
     data["destination_expected"] = {
         "credentials": _section_state(
-            data["destination"] / "credentials", data["destination_profile"]
+            _credentials_file(data["destination"]), data["destination_profile"]
         ),
         "config": _section_state(
-            data["destination"] / "config",
+            _config_file(data["destination"]),
             _section(data["destination_profile"], config=True),
         ),
     }
@@ -2597,7 +2895,7 @@ def _assume_original_section(
     profile = str(data["source_profile"] if source else data["destination_profile"])
     if source and data["legacy"] and kind == "credentials":
         return {"exists": True, "values": dict(data["legacy"][1])}
-    parser = _read_ini(directory / kind)
+    parser = _read_ini(_aws_file(directory, kind))
     section = _section(profile, config=kind == "config")
     values = _section_values(parser, section)
     return {"exists": values is not None, "values": values or {}}
@@ -2619,7 +2917,7 @@ def _planned_destination_config(data: dict[str, Any], args: Any) -> dict[str, st
     del args  # Region precedence was frozen into the prepared plan.
     destination = cast("Path", data["destination"])
     profile = str(data["destination_profile"])
-    parser = _read_ini(destination / "config")
+    parser = _read_ini(_config_file(destination))
     section = _section(profile, config=True)
     values = dict(parser[section].items()) if section in parser else {}
     preference = data.get("region_preference")
@@ -2648,9 +2946,9 @@ def _revalidate_assume_plan(
         directory = cast("Path", data[directory_key])
         profile = str(data[profile_key])
         current = {
-            "credentials": _section_state(directory / "credentials", profile),
+            "credentials": _section_state(_credentials_file(directory), profile),
             "config": _section_state(
-                directory / "config", _section(profile, config=True)
+                _config_file(directory), _section(profile, config=True)
             ),
         }
         changed = changed or current != data[f"{prefix}_expected"]
@@ -2716,6 +3014,15 @@ def _write_assume_journal(journal: dict[str, Any]) -> None:
     )
 
 
+def _journal_layouts() -> dict[str, list[list[str]]]:
+    """Return non-standard file layouts a later recovery must re-register."""
+    layouts = [
+        [str(credentials), str(config)]
+        for credentials, config in (_FILE_LAYOUTS.get() or {}).values()
+    ]
+    return {"layouts": layouts} if layouts else {}
+
+
 def _build_assume_journal(
     data: dict[str, Any],
     args: Any,
@@ -2766,7 +3073,7 @@ def _build_assume_journal(
     )
     section_backup = {
         "credentials": {
-            "path": str((destination / "credentials").absolute()),
+            "path": str(_credentials_file(destination).absolute()),
             "section": destination_profile,
             "original": destination_original["credentials"],
             "installed": {
@@ -2775,7 +3082,7 @@ def _build_assume_journal(
             },
         },
         "config": {
-            "path": str((destination / "config").absolute()),
+            "path": str(_config_file(destination).absolute()),
             "section": _section(destination_profile, config=True),
             "original": destination_original["config"],
             "installed": {
@@ -2792,6 +3099,7 @@ def _build_assume_journal(
     destination_session = {
         **metadata,
         "destination": str(destination),
+        **_layout_metadata(destination),
         "profile": destination_profile,
         "auth_method": "assume-role",
         "started_at": _state.iso_now(),
@@ -2854,6 +3162,7 @@ def _build_assume_journal(
         }
     return {
         "schema_version": 2,
+        **_journal_layouts(),
         "kind": "assume-role",
         "phase": "prepared",
         "source": {
@@ -2970,7 +3279,7 @@ def _validate_assume_recovery(journal: dict[str, Any], *, roll_forward: bool) ->
     destination_directory = Path(destination["directory"])
     destination_profile = str(destination["profile"])
     destination_credentials = _section_state(
-        destination_directory / "credentials", destination_profile
+        _credentials_file(destination_directory), destination_profile
     )
     _require_assume_state(
         "destination credential section",
@@ -2980,7 +3289,7 @@ def _validate_assume_recovery(journal: dict[str, Any], *, roll_forward: bool) ->
         else destination["expected"]["credentials"],
     )
     destination_config = _section_state(
-        destination_directory / "config",
+        _config_file(destination_directory),
         _section(destination_profile, config=True),
     )
     if roll_forward:
@@ -3030,7 +3339,7 @@ def _validate_assume_recovery(journal: dict[str, Any], *, roll_forward: bool) ->
         source_profile = str(source["profile"])
         for kind in ("credentials", "config"):
             current = _section_state(
-                source_directory / kind,
+                _aws_file(source_directory, kind),
                 _section(source_profile, config=kind == "config"),
             )
             allowed = [source["expected"][kind]]
@@ -3176,7 +3485,7 @@ def _install_assume_destination(journal: dict[str, Any]) -> None:
     directory = Path(destination["directory"])
     profile = str(destination["profile"])
     _write_section_cas(
-        directory / "config",
+        _config_file(directory),
         _section(profile, config=True),
         expected=destination["expected"]["config"],
         final=destination["final"]["config"],
@@ -3185,7 +3494,7 @@ def _install_assume_destination(journal: dict[str, Any]) -> None:
     )
     _require_assume_state(
         "destination credential section",
-        _section_state(directory / "credentials", profile),
+        _section_state(_credentials_file(directory), profile),
         destination["final"]["credentials"],
     )
     _write_session_cas(
@@ -3206,7 +3515,7 @@ def _finish_assume_source(journal: dict[str, Any]) -> list[dict[str, str]]:
         for kind in ("credentials", "config"):
             final_values = source["original"][kind]
             _write_section_cas(
-                directory / kind,
+                _aws_file(directory, kind),
                 _section(profile, config=kind == "config"),
                 expected=source["expected"][kind],
                 final=_original_section_state(final_values),
@@ -3293,14 +3602,17 @@ def _finish_assume_source(journal: dict[str, Any]) -> list[dict[str, str]]:
     return cache_residue
 
 
+@_scoped
 def _recover_assume_journal(journal: dict[str, Any]) -> None:
     """Recover by finishing restriction/logout, never restoring expanded source auth."""
     if journal.get("schema_version") != 2:
         raise _configs.OperationalError("Unsupported AssumeRole transaction journal.")
+    for credentials, config in journal.get("layouts") or []:
+        _register_files(Path(str(credentials)), Path(str(config)))
     destination = journal["destination"]
     directory = Path(destination["directory"])
     profile = str(destination["profile"])
-    credentials = _section_state(directory / "credentials", profile)
+    credentials = _section_state(_credentials_file(directory), profile)
     installed = credentials == destination["final"]["credentials"]
     prepared = journal.get("phase") == "prepared"
     if not installed and not (
@@ -3329,6 +3641,24 @@ def assume_role(
     plan = prepared or prepare_assume_role(context)
     if not isinstance(plan, AssumeRolePlan):
         raise TypeError("assume_role requires prepare_assume_role output")
+    with _layout_scope():
+        endpoints = plan._data.get("endpoints")
+        if isinstance(endpoints, _Endpoints):
+            _register_source(endpoints.source)
+            _register_source(endpoints.destination)
+        return _assume_role(context, plan)
+
+
+def assume_destination_lines(plan: AssumeRolePlan) -> tuple[str, ...]:
+    """Return the human block naming the files an AssumeRole plan will change."""
+    data = plan._data if isinstance(plan, AssumeRolePlan) else {}
+    endpoints = data.get("endpoints")
+    if not isinstance(endpoints, _Endpoints):
+        return ()
+    return endpoints.lines(_LOGIN_ACTIONS["assume"])
+
+
+def _assume_role(context: _configs.Context, plan: AssumeRolePlan) -> _configs.Result:
     data = plan._data
     if plan._consumed:
         raise AssumePlanChanged(
@@ -3366,7 +3696,7 @@ def assume_role(
             "aws_session_token": credentials["SessionToken"],
         }
         _write_section_cas(
-            destination / "credentials",
+            _credentials_file(destination),
             str(data["destination_profile"]),
             expected=journal["destination"]["expected"]["credentials"],
             final=journal["destination"]["final"]["credentials"],
@@ -3703,6 +4033,8 @@ _PUBLIC_SESSION_STRING_FIELDS = {
     "region_input_kind",
     "region_alias",
     "region_warning",
+    "credentials_file",
+    "config_file",
 }
 _PUBLIC_SESSION_BOOL_FIELDS = {
     "cache_cleanup_incomplete",
@@ -3855,6 +4187,7 @@ def _safe_caller_arn(arn: str, *, account: str, partition: str) -> str | None:
     return None
 
 
+@_scoped
 def _verify_status(item: dict[str, Any]) -> dict[str, Any]:
     if item.get("state") in {
         "ecr-only",
@@ -3877,8 +4210,9 @@ def _verify_status(item: dict[str, Any]) -> dict[str, Any]:
     directory = Path(str(item["destination"]))
     profile = str(item.get("profile", "default"))
     try:
+        _register_session_files(item)
         with _aws_environment(
-            directory / "config", directory / "credentials", _native_login_cache()
+            _config_file(directory), _credentials_file(directory), _native_login_cache()
         ):
             account, partition, arn = _identity(
                 boto3.Session(
@@ -4192,31 +4526,39 @@ def profile_inventory(
     return {"profiles": profiles, "count": len(profiles), "warnings": warnings}
 
 
-def _selected_profile_endpoint(args: Any) -> tuple[Path, str, str | None]:
+def _selected_profile_endpoint(
+    args: Any,
+) -> _credential_source.CredentialSource:
     """Resolve one profile/location selector for local profile configuration.
 
-    Profile region editing writes one folder's config file, so it uses only the
-    explicit flag and saved-target layers of the shared resolver; an omitted
-    selector keeps meaning ``default`` in ``~/.aws``.
+    Uses the shared write precedence: ``--profile``/``--directory``/
+    ``--location`` or a saved target, then ``AWS_PROFILE``/
+    ``AWS_DEFAULT_PROFILE`` and ``AWS_CONFIG_FILE``/
+    ``AWS_SHARED_CREDENTIALS_FILE``, then the labelled ``default`` profile in
+    ``~/.aws``. A managed session's recorded files win for that session, and the
+    file layout is registered for the current command.
     """
-    source = _credential_source.resolve(args, environ={})
-    return (
-        source.config_file.parent,
-        _normalize_profile(source.profile),
-        source.target,
-    )
+    source = _credential_source.resolve_write(args, profile_flag="--profile")
+    folder = source.credentials_file.parent.absolute()
+    record = _state.load_sessions().get(f"{folder}::{source.profile_name}")
+    source = _with_recorded_files(source, record)
+    _register_source(source)
+    return source
 
 
 def _profile_region_result(
-    directory: Path, profile: str, *, target: str | None = None
+    source: _credential_source.CredentialSource,
 ) -> dict[str, Any]:
+    directory = source.credentials_file.parent.absolute()
+    profile = source.profile_name
     current = _profile_region(directory, profile)
     result: dict[str, Any] = {
         "directory": str(directory),
         "location": _location_for_directory(directory),
         "profile": profile,
-        "target": target,
+        "target": source.target,
         "region": current,
+        "credentials": source.as_dict(),
     }
     if current:
         data = _state.load_config()
@@ -4238,10 +4580,23 @@ def _profile_region_result(
     return result
 
 
+@_scoped
 def profile_region_get(args: Any) -> dict[str, Any]:
     """Return one profile's physical service region without loading credentials."""
-    directory, profile, target = _selected_profile_endpoint(args)
-    return _profile_region_result(directory, profile, target=target)
+    return _profile_region_result(_selected_profile_endpoint(args))
+
+
+def profile_region_lines(value: dict[str, Any], action: str) -> tuple[str, ...]:
+    """Return the human block naming the config file a region command uses."""
+    descriptor = value.get("credentials")
+    if not isinstance(descriptor, dict):
+        return ()
+    return _credential_source.write_lines(
+        action,
+        _credential_source.CredentialSource.from_dict(descriptor),
+        files=("config",),
+        preposition="from" if action.startswith("Reading") else "into",
+    )
 
 
 def _rebase_managed_region(
@@ -4297,10 +4652,13 @@ def _rebase_managed_region(
     config_backup["installed"] = _section_state(config, _section(profile, config=True))
 
 
+@_scoped
 def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     """Transactionally persist a profile region and rebase managed logout state."""
-    directory, profile, target = _selected_profile_endpoint(args)
-    config_path = directory / "config"
+    endpoint = _selected_profile_endpoint(args)
+    directory = endpoint.credentials_file.parent.absolute()
+    profile = endpoint.profile_name
+    config_path = _config_file(directory)
     section = _section(profile, config=True)
     parser = _read_ini(config_path)
     current = parser.get(section, "region", fallback="").strip() or None
@@ -4318,7 +4676,7 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     )
     if clear:
         if current is None:
-            result = _profile_region_result(directory, profile, target=target)
+            result = _profile_region_result(endpoint)
             result.update(changed=False, previous_region=None, warnings=[])
             return result
         if managed and managed.get("auth_method") == "browser-native":
@@ -4353,9 +4711,17 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
             )
     selected = resolution.canonical if resolution else None
     if selected == current:
-        result = _profile_region_result(directory, profile, target=target)
+        result = _profile_region_result(endpoint)
         result.update(changed=False, previous_region=current, warnings=[])
         return result
+    _announce(
+        args,
+        _credential_source.write_lines(
+            "Clearing region" if resolution is None else "Writing region",
+            endpoint,
+            files=("config",),
+        ),
+    )
     journal = _begin([config_path, _state.sessions_path()])
     try:
         if section not in parser:
@@ -4380,7 +4746,7 @@ def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     except Exception:
         _rollback(journal)
         raise
-    result = _profile_region_result(directory, profile, target=target)
+    result = _profile_region_result(endpoint)
     result.update(
         changed=True,
         previous_region=current,
@@ -4409,7 +4775,7 @@ def _profile_section_plans(
             if isinstance(item, dict)
         }
         relevant = any(
-            (destination / filename).absolute() in snapshots
+            _aws_file(destination, filename).absolute() in snapshots
             for filename in ("credentials", "config")
         )
         if relevant and not force:
@@ -4424,7 +4790,7 @@ def _profile_section_plans(
             ("credentials", "credentials", False),
             ("config", "config", True),
         ):
-            path = (destination / filename).absolute()
+            path = _aws_file(destination, filename).absolute()
             snapshot = snapshots.get(path)
             if snapshot is None:
                 continue
@@ -4441,9 +4807,7 @@ def _profile_section_plans(
     for kind, item in sections.items():
         if not isinstance(item, dict):
             raise _configs.OperationalError("Managed session section state is invalid.")
-        expected_path = (
-            destination / ("config" if kind == "config" else "credentials")
-        ).absolute()
+        expected_path = (_aws_file(destination, kind)).absolute()
         path = Path(str(item.get("path", ""))).absolute()
         expected_section = _section(profile, config=kind == "config")
         if path != expected_path or item.get("section") != expected_section:
@@ -4492,7 +4856,7 @@ def _upgrade_legacy_browser_lineage(
     removals: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Bind an exact legacy cache claim to stable lineage when AWS can verify it."""
-    config = destination / "config"
+    config = _config_file(destination)
     try:
         candidate = _browser_cache_lineage(config, profile, root)
     except _configs.OperationalError:
@@ -4511,7 +4875,7 @@ def _upgrade_legacy_browser_lineage(
         return None
     try:
         with _aws_environment(
-            destination / "config", destination / "credentials", root
+            _config_file(destination), _credentials_file(destination), root
         ):
             active = boto3.Session(
                 profile_name=profile,
@@ -4642,7 +5006,7 @@ def _tracked_login_cache_plan(  # noqa: PLR0911
             ]
             removals.append(upgraded)
             return allowed_roots, removals, residue, upgraded
-    config = destination / "config"
+    config = _config_file(destination)
     try:
         root = allowed_roots[0]
         current = _browser_cache_lineage(config, profile, root)
@@ -4686,8 +5050,8 @@ def _tracked_login_cache_plan(  # noqa: PLR0911
             if needs_identity:
                 try:
                     with _aws_environment(
-                        destination / "config",
-                        destination / "credentials",
+                        _config_file(destination),
+                        _credentials_file(destination),
                         root,
                     ):
                         current_region = session.get("region") or _profile_region(
@@ -4840,11 +5204,13 @@ def matches_logout_exclusion(
     )
 
 
+@_scoped
 def _logout_key(key: str, args: Any) -> dict[str, Any]:
     sessions = _state.load_sessions()
     session = sessions.get(key)
     if not session:
         return {"key": key, "state": "not-managed", "changed": False}
+    _register_session_files(session)
     destination = Path(str(session["destination"])).absolute()
     profile = str(session.get("profile", "default"))
     if _matches_except(session, set(getattr(args, "except_profiles", []) or [])):
@@ -4857,7 +5223,11 @@ def _logout_key(key: str, args: Any) -> dict[str, Any]:
         session, destination, profile, force=force
     )
     journal = _begin(
-        [destination / "credentials", destination / "config", _state.sessions_path()]
+        [
+            _credentials_file(destination),
+            _config_file(destination),
+            _state.sessions_path(),
+        ]
     )
     residual: dict[str, Any] = {
         "destination": str(destination),
@@ -4964,17 +5334,70 @@ def _logout_key(key: str, args: Any) -> dict[str, Any]:
     return outcome
 
 
+LOGOUT_ACTION = "Restoring original credentials"
+
+
+def _with_recorded_files(
+    endpoint: _credential_source.CredentialSource, record: object
+) -> _credential_source.CredentialSource:
+    """Use the files a managed session recorded, labelled ``recorded at login``.
+
+    A session records its files only when they are not the standard
+    ``FOLDER/credentials`` and ``FOLDER/config`` pair; those recorded files are
+    authoritative when restoring or replacing that session.
+    """
+    if not isinstance(record, dict):
+        return endpoint
+    recorded = (record.get("credentials_file"), record.get("config_file"))
+    if not all(isinstance(item, str) for item in recorded):
+        return endpoint
+    credentials, config = (Path(str(item)) for item in recorded)
+    changes: dict[str, Any] = {}
+    if credentials != endpoint.credentials_file:
+        changes.update(credentials_file=credentials, credentials_file_source="session")
+    if config != endpoint.config_file:
+        changes.update(config_file=config, config_file_source="session")
+    return dataclasses.replace(endpoint, **changes)
+
+
+def logout_endpoint(
+    context: _configs.Context,
+) -> _credential_source.CredentialSource:
+    """Resolve the destination a single logout restores.
+
+    A managed session records the files it changed when they are not the
+    standard ``FOLDER/credentials`` and ``FOLDER/config`` pair; those recorded
+    files are authoritative for the restore and are labelled as such.
+    """
+    destination = _resolve_endpoints(context.args).destination
+    folder = destination.credentials_file.parent.absolute()
+    record = _state.load_sessions().get(f"{folder}::{destination.profile_name}")
+    return _with_recorded_files(destination, record)
+
+
+@_scoped
 def logout(context: _configs.Context) -> bool:
     """Restore one managed session locally using compare-and-swap sections."""
-    _source, _source_profile, destination, profile = _paths(context.args)
-    key = f"{destination.absolute()}::{profile}"
+    destination = logout_endpoint(context)
+    folder = destination.credentials_file.parent.absolute()
+    key = f"{folder}::{destination.profile_name}"
+    if key in _state.load_sessions():
+        _announce(
+            context.args,
+            _credential_source.write_lines(
+                LOGOUT_ACTION, destination, preposition="in"
+            ),
+        )
     return bool(_logout_key(key, context.args)["changed"])
 
 
+@_scoped
 def logout_environment_warnings(context: _configs.Context) -> tuple[str, ...]:
     """Return stale ambient-profile warnings for the logout destination."""
-    _source, _source_profile, destination, profile = _paths(context.args)
-    return stale_profile_environment_warnings(destination, profile)
+    destination = logout_endpoint(context)
+    return stale_profile_environment_warnings(
+        _register_source(destination), destination.profile_name
+    )
 
 
 def logout_all(args: Any) -> dict[str, Any]:

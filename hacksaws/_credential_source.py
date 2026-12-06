@@ -31,16 +31,20 @@ Two credential modes follow from the profile field:
 ``AWS_ENDPOINT_URL*`` overrides (and configured ``endpoint_url`` values) are
 always ignored, and :func:`environment` restores ``os.environ`` exactly.
 
-Login and write paths can adopt this module through :func:`resolve` (argparse
-selectors), :func:`for_directory` (an already-chosen folder and profile),
-:func:`environment`, and :func:`session`.
+Login and write commands (``mfa``, ``pk``/``web``, ``assume``, ``logout``, and
+``profile region``) resolve with the same precedence through
+:func:`resolve_write`, which never selects ambient mode: when no flag, target,
+or environment variable names a profile they use ``default``, labelled as a
+fallback. :func:`write_lines` renders the destination they are about to change.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import os
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
@@ -61,16 +65,31 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
 ProfileSource = Literal[
-    "--profile", "target", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "none"
+    "--profile",
+    "argument",
+    "target",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "--to",
+    "--to-profile",
+    "fallback",
+    "none",
 ]
 FileSource = Literal[
     "--directory",
     "--location",
+    "--name",
     "target",
     "AWS_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
+    "--to",
+    "--to-directory",
+    "session",
     "default",
 ]
+
+FALLBACK_PROFILE = "default"
+"""Profile login and write commands use when nothing selects one (never ambient)."""
 
 PROFILE_ENVIRONMENT_KEYS = ("AWS_PROFILE", "AWS_DEFAULT_PROFILE")
 """Profile selectors honored in order when no flag or target supplies one."""
@@ -196,6 +215,22 @@ class CredentialSource:
             "region_source": self.region_source,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CredentialSource:
+        """Rebuild a descriptor from :meth:`as_dict` output."""
+        return cls(
+            profile=data.get("profile"),
+            profile_source=data["profile_source"],
+            config_file=Path(str(data["config_file"])),
+            config_file_source=data["config_file_source"],
+            credentials_file=Path(str(data["credentials_file"])),
+            credentials_file_source=data["credentials_file_source"],
+            target=data.get("target"),
+            provider=data.get("provider"),
+            region=data.get("region"),
+            region_source=data.get("region_source"),
+        )
+
     def text_lines(self) -> tuple[str, ...]:
         """Return the human credentials header block."""
         if self.selected:
@@ -232,18 +267,21 @@ class CredentialSource:
         return "\n".join(self.text_lines())
 
 
+_SOURCE_TEXT = {
+    "default": "(default)",
+    "fallback": "(fallback)",
+    "argument": "(from command argument)",
+    "session": "(recorded at login)",
+    "profile": "(from profile config)",
+    "account": "(from account preference)",
+    "hacksaws-config": "(from hacksaws config)",
+}
+
+
 def _source_text(source: str, target: str | None) -> str:
-    if source == "default":
-        return "(default)"
     if source == "target":
         return f"(from target {target!r})" if target else "(from target)"
-    if source == "profile":
-        return "(from profile config)"
-    if source == "account":
-        return "(from account preference)"
-    if source == "hacksaws-config":
-        return "(from hacksaws config)"
-    return f"(from {source})"
+    return _SOURCE_TEXT.get(source, f"(from {source})")
 
 
 def display_path(path: Path) -> str:
@@ -344,6 +382,99 @@ def resolve(
         target=target_name,
         location=location,
     )
+
+
+def resolve_write(
+    args: argparse.Namespace | object,
+    *,
+    environ: Mapping[str, str] | None = None,
+    config: dict[str, Any] | None = None,
+    profile_flag: ProfileSource = "argument",
+) -> CredentialSource:
+    """Resolve a login or write endpoint with :func:`resolve` precedence.
+
+    ``args`` may also carry ``aws_account_name`` (the login ``-n/--name``
+    location selector, which wins over ``--directory`` as it always has). The
+    explicit profile is labelled ``profile_flag`` (a positional ``argument`` for
+    login commands). A saved target is a secure preset for write commands, so
+    profile and folder flags are ignored alongside it (the CLI rejects them);
+    fields the target leaves unset still fall through to the environment. When
+    nothing selects a profile, the result names :data:`FALLBACK_PROFILE` with
+    source ``fallback`` so write commands never use ambient-chain credentials.
+    """
+    target = cast("str | None", getattr(args, "target", None))
+    name = (
+        None if target else cast("str | None", getattr(args, "aws_account_name", None))
+    )
+    location = (
+        None if target else cast("str | None", getattr(args, "location", None))
+    ) or name
+    selectors = types.SimpleNamespace(
+        profile=None if target else getattr(args, "profile", None),
+        directory=None if target or location else getattr(args, "directory", None),
+        location=location,
+        target=target,
+    )
+    source = resolve(selectors, environ=environ, config=config)
+    if source.profile_source == "--profile":
+        source = dataclasses.replace(source, profile_source=profile_flag)
+    if name and source.config_file_source == "--location":
+        source = dataclasses.replace(
+            source, config_file_source="--name", credentials_file_source="--name"
+        )
+    if source.profile is None:
+        source = dataclasses.replace(
+            source, profile=FALLBACK_PROFILE, profile_source="fallback"
+        )
+    return source
+
+
+def write_lines(
+    action: str,
+    destination: CredentialSource,
+    *,
+    source: CredentialSource | None = None,
+    files: tuple[Literal["credentials", "config"], ...] = ("credentials", "config"),
+    preposition: str = "into",
+) -> tuple[str, ...]:
+    """Return the human block naming the files a write command will change.
+
+    For example::
+
+        Writing MFA session for profile 'work' (from AWS_PROFILE)
+          into ~/work/aws/credentials (from AWS_SHARED_CREDENTIALS_FILE)
+          and ~/.aws/config (default)
+
+    A ``source`` that differs from the destination is named on a final line.
+    """
+    profile = _source_text(destination.profile_source, destination.target)
+    lines = [f"{action} for profile {destination.profile_name!r} {profile}"]
+    for index, kind in enumerate(files):
+        path, origin = (
+            (destination.config_file, destination.config_file_source)
+            if kind == "config"
+            else (destination.credentials_file, destination.credentials_file_source)
+        )
+        lead = preposition if index == 0 else "and"
+        lines.append(
+            f"  {lead} {display_path(path)} {_source_text(origin, destination.target)}"
+        )
+    if source is not None and (
+        source.profile_name,
+        source.credentials_file,
+        source.config_file,
+    ) != (
+        destination.profile_name,
+        destination.credentials_file,
+        destination.config_file,
+    ):
+        lines.append(
+            f"  using source profile {source.profile_name!r} "
+            f"{_source_text(source.profile_source, source.target)} in "
+            f"{display_path(source.credentials_file)} "
+            f"{_source_text(source.credentials_file_source, source.target)}"
+        )
+    return tuple(_output.safe_terminal_text(line) for line in lines)
 
 
 def _resolve_profile(
@@ -498,3 +629,26 @@ def missing_credentials_message(source: CredentialSource) -> str:
         "(environment keys, shared files, SSO, web identity, container, or "
         "instance metadata). Select a profile with --profile or AWS_PROFILE."
     )
+
+
+_CONFIRMATION_SOURCE: contextvars.ContextVar[CredentialSource | None] = (
+    contextvars.ContextVar("hacksaws_confirmation_source", default=None)
+)
+
+
+@contextlib.contextmanager
+def confirming(source: object) -> Iterator[None]:
+    """Make ``source`` the credentials shown above confirmation prompts."""
+    token = _CONFIRMATION_SOURCE.set(
+        source if isinstance(source, CredentialSource) else None
+    )
+    try:
+        yield
+    finally:
+        _CONFIRMATION_SOURCE.reset(token)
+
+
+def confirmation_header() -> str:
+    """Return the credentials block to print before a mutation confirmation."""
+    source = _CONFIRMATION_SOURCE.get()
+    return f"{source.text()}\n\n" if source is not None else ""
