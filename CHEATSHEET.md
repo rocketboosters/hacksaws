@@ -42,6 +42,7 @@ Shared login flags:
 --external-id VALUE            AssumeRole only
 --session-name NAME            AssumeRole only
 --region REGION
+--allow-unknown-region          exact canonical region missing from Botocore only
 --duration VALUE, --ttl VALUE  role-only duration (e.g. 45m)
 --htl N | --mtl N | --stl N    role-only hours/minutes/seconds aliases
 --ecr [--podman] [--ecr-region REGION]...
@@ -116,6 +117,8 @@ Common options:
 --duration/--ttl, --htl/--mtl/--stl
 --keep-source                 retain the live source after successful handoff
 --keep-ecr                    retain tracked ECR authorization
+--allow-unknown-region        exact canonical region missing from Botocore only
+--save=NAME | --save-name NAME  save the workflow as +NAME (same save rules as login)
 --replace                     allow an existing unmanaged destination
 --yes                         approve the secret-free plan noninteractively
 ```
@@ -147,14 +150,16 @@ hacksaws KIND remove NAME [--cascade] [--yes]
 
 ```shell
 # Accounts
-hacksaws account add NAME ACCOUNT_ID --partition aws|aws-us-gov|aws-cn \
-  [--profile PROFILE|--target +TARGET] [--no-verify] [--description TEXT]
+hacksaws account add NAME ACCOUNT_ID [--partition aws|aws-us-gov|aws-cn] \
+  [--region REGION_OR_ALIAS] [--profile PROFILE|--target +TARGET] \
+  [--no-verify] [--description TEXT]
 hacksaws account update NAME [--profile PROFILE|--target +TARGET] [--no-verify]
 
 # Boundaries
 hacksaws boundary add NAME ROLE --account ACCOUNT [--policy VALUE] \
   [--external-id VALUE] [--duration 45m] [--no-verify] [--description TEXT]
-hacksaws boundary update NAME [--policy VALUE|--clear-policy] \
+hacksaws boundary update NAME [--role ROLE] [--account ACCOUNT] \
+  [--policy VALUE|--clear-policy] \
   [--external-id VALUE|--clear-external-id] \
   [--duration VALUE|--clear-duration]
 
@@ -162,13 +167,16 @@ hacksaws boundary update NAME [--policy VALUE|--clear-policy] \
 hacksaws target add NAME --source-account ACCOUNT [--source-profile PROFILE] \
   [--source-location LOCATION|--source-directory PATH] \
   [--to LOCATION:PROFILE|--to-directory PATH --to-profile PROFILE] \
-  [--boundary BOUNDARY] [--description TEXT]
+  [--boundary BOUNDARY] [--region REGION_OR_ALIAS] [--description TEXT]
 hacksaws target add NAME --from-session PROFILE \
   [--location LOCATION|-d DIRECTORY] [--policy VALUE] \
   [--save-source-account NAME] [--save-role-account NAME] \
   [--save-boundary NAME] [--external-id VALUE --save-external-id] \
   [--store-policy-as NAME]
-hacksaws target update NAME [--boundary NAME|--clear-boundary]
+hacksaws target update NAME [--boundary NAME|--clear-boundary] \
+  [--source-account ACCOUNT] [--source-profile PROFILE] \
+  [--source-location LOCATION|--source-directory PATH] \
+  [--to LOCATION:PROFILE|--to-directory PATH --to-profile PROFILE|--clear-destination]
 ```
 
 `target add --from-session` reconstructs configuration only from a usable,
@@ -180,7 +188,7 @@ succeeded but the optional post-login configuration save did not.
 ```shell
 hacksaws region list [PATTERN]... [--partition PARTITION|--account ACCOUNT]
 hacksaws region list --all-partitions
-hacksaws region explain REGION_OR_ALIAS [--account ACCOUNT]
+hacksaws region explain REGION_OR_ALIAS [--partition PARTITION|--account ACCOUNT]
 hacksaws region alias add ALIAS REGION_OR_ALIAS [--description TEXT]
 hacksaws region alias update ALIAS [--region REGION_OR_ALIAS] \
   [--description TEXT|--clear-description]
@@ -237,14 +245,15 @@ hacksaws cache get [max-age] [--json]
 hacksaws cache set max-age DURATION
 hacksaws cache clear [PATTERN]... [--stale|--all] [--yes]
 
-hacksaws status [--json]
-hacksaws status [--verify]
+hacksaws status [--profile PROFILE] [--location LOCATION|-d DIRECTORY] \
+  [--verify] [--json]
 hacksaws profile list [PATTERN]... [--verify] [--wide] [--json]
 hacksaws logout PROFILE [--name LOCATION] [--force] [--keep-ecr]
 hacksaws logout --all [--except PATTERN]... [--force] [--keep-ecr]
 hacksaws config show [--account ACCOUNT] [--json]
 hacksaws config explain +TARGET [--json]
-hacksaws config check [--profile PROFILE|--target +TARGET] [--remote] [--probe] \
+hacksaws config check [--profile PROFILE|--target +TARGET] \
+  [--location LOCATION|-d DIRECTORY] [--remote] [--probe] \
   [--account ACCOUNT] [--no-verify] [--json]
 hacksaws config fix [--account ACCOUNT] \
   [--profile PROFILE|--target +TARGET] [--location LOCATION|-d DIRECTORY] \
@@ -267,14 +276,15 @@ hacksaws history check
 hacksaws history clear (--before TIME|--all) [--dry-run] [--yes]
 ```
 
-List/search/report/export also accept `--command`, `--outcome`, `--account`,
-`--resource`, `--failure`, `--phase`, `--limit`, and `--include-running`.
-`--failure` selects a safe failure category such as `unknown-option` or
-`missing-option-value`; `--phase` selects `global`, `selector`, `argparse`, or
-`semantic`. `TIME` is an ISO timestamp or a duration ago using seconds, minutes,
-hours, days, or weeks, such as `15m`, `24h`, `7d`, or `2weeks`. Clear never
-removes a running command or unresolved recovery record; interactive apply
-requires typing exactly `yes`, and noninteractive/JSON apply requires `--yes`.
+List/search/report/export also accept `--since`, `--until`, `--command`,
+`--outcome`, `--account`, `--resource`, `--failure`, `--phase`, `--limit`, and
+`--include-running`. `--failure` selects a safe failure category such as
+`unknown-option` or `missing-option-value`; `--phase` selects `global`,
+`selector`, `argparse`, or `semantic`. `TIME` is an ISO timestamp or a duration
+ago using seconds, minutes, hours, days, or weeks, such as `15m`, `24h`, `7d`,
+or `2weeks`. Clear never removes a running command or unresolved recovery
+record; interactive apply requires typing exactly `yes`, and noninteractive/JSON
+apply requires `--yes`.
 
 History stores safe command metadata and outcomes, never raw arguments,
 stdout/stderr, prompts, paths, documents, credentials, MFA codes, external IDs,
@@ -379,6 +389,7 @@ Selectors are visible on and should normally be placed on each terminal command:
 --target NAME                  saved source; conflicts with profile/location/directory
 --account NAME_OR_ID           account assertion; may combine with --target
 --region REGION                regional clients and console links
+--allow-unknown-region         exact canonical region missing from Botocore only
 --dry-run                      normal mutation: validate/plan, never mutate or journal
 --yes                          exact noninteractive approval (mutations only)
 ```
@@ -391,11 +402,12 @@ the environment; see [Credential resolution](#credential-resolution).
 
 ```shell
 hacksaws iam list [PATTERN]... [--roles] [--policies] [--group-grants] \
-  [--created] [--adopted] [--smoke] [--smoke-run RUN_ID] [--compact|--wide] \
+  [--created] [--adopted] [--legacy] [--smoke] [--smoke-run RUN_ID] \
+  [--compact|--wide] \
   [--all|--all-account] [--details] [--progress|--no-progress]
 
 hacksaws cleanup PATTERN... [--roles] [--policies] [--group-grants] \
-  [--created] [--adopted] [--cascade] [--remove-boundaries] \
+  [--created] [--adopted] [--legacy] [--cascade] [--remove-boundaries] \
   [--remove-from-instance-profiles] [--dry-run|--yes]
 hacksaws cleanup --all [same filters and safety options]
 hacksaws cleanup --smoke [same filters and safety options]
@@ -404,7 +416,9 @@ hacksaws cleanup --smoke-run RUN_ID [same filters and safety options]
 
 Patterns are case-insensitive fnmatch expressions and are ORed. `--all`
 conflicts with patterns. No type flags means all supported types. No origin
-flags means created and adopted resources. Smoke selectors further narrow
+flags means created and adopted resources for `cleanup`, plus legacy
+(pre-origin-tracking) resources for `iam list`; `cleanup` includes legacy
+resources only with an explicit `--legacy`. Smoke selectors further narrow
 matches. Cleanup orders group grants, roles, then policies; blocked/transient
 work does not prevent independent resources from being attempted.
 
@@ -415,8 +429,8 @@ any IAM path. Adopted resources keep their original path, and `--path` or
 whole account and verifies tags on every matching candidate; patterns narrow
 that candidate set before any per-resource read. `--all` (alias `--all-account`)
 also includes resources Hacksaws does not own; untagged legacy resources still
-cannot be classified as Hacksaws-owned. Explicit `--created` or `--adopted`
-filters still narrow an `--all` scan. The managed view ends with
+cannot be classified as Hacksaws-owned. Explicit `--created`, `--adopted`, or
+`--legacy` filters still narrow an `--all` scan. The managed view ends with
 `Showing hacksaws-managed resources. Use --all to include everything.`
 `--details` performs the additional dependency lookups; `--wide` only changes
 presentation. Progress is delayed and written to stderr for human terminals.
@@ -508,7 +522,8 @@ hacksaws iam role update ROLE [--description TEXT|--clear-description]
   [--trust-policy FILE] [metadata/duration options] [selectors] [--dry-run] [--yes]
 hacksaws iam role delete ROLE [--cascade] [--remove-from-instance-profiles]
   [--unmanaged] [--service-role] [selectors] [--dry-run] [--yes]
-hacksaws iam role attach ROLE POLICY [--inline] [--policy-name NAME]
+hacksaws iam role attach ROLE [POLICY|--policy NAME_OR_ARN|--file FILE]
+  [--inline] [--policy-name NAME]
   [--path IAM_PATH] [metadata options] [selectors] [--dry-run] [--yes]
 hacksaws iam role detach ROLE POLICY [selectors] [--dry-run] [--yes]
 hacksaws iam role adopt ROLE [--owner NAME] [--audit-id ID]
@@ -548,7 +563,7 @@ hacksaws iam policy create|publish FILE [NAME] [selectors]
   [--description TEXT] [--path IAM_PATH] [--replace]
   [--format json|yaml|toml] [--metadata none|nested|sidecar]
   [--metadata-file FILE] [--tag KEY=VALUE]... [--local-validation-only]
-  [--replace] [--dry-run] [--yes]
+  [--dry-run] [--yes]
 hacksaws iam policy list [PATTERN]... [--custom|--aws|--all] [selectors]
   [--compact|--wide]
 hacksaws iam policy get POLICY [selectors]

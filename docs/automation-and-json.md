@@ -12,10 +12,10 @@ uses `detailsComplete: false` and omits dependency fields unless `--details` was
 explicitly requested; progress timing and transient counts are never part of the
 stable envelope. `scope` is `canonical` or `all-account`;
 `inventoryComplete: false` means one or more candidates were omitted and the
-`warnings` array explains why. Explicit `--created` or `--adopted` filters still
-narrow an `--all` (alias `--all-account`) inventory; `detailsComplete` reports
-whether dependency-detail inclusion was requested, not whether warnings
-occurred.
+`warnings` array explains why. Explicit `--created`, `--adopted`, or `--legacy`
+filters still narrow an `--all` (alias `--all-account`) inventory;
+`detailsComplete` reports whether dependency-detail inclusion was requested, not
+whether warnings occurred.
 
 `iam list`, `iam role list`, and `iam policy list` default to Hacksaws-managed
 resources and report that view with a boolean `managedOnly` field: `true` for

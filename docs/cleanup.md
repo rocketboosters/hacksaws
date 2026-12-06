@@ -16,10 +16,10 @@ The default inventory shows only Hacksaws-managed resources, verified from live
 ownership tags at any IAM path, so adopted resources and custom or changed paths
 are included. `--all` (alias `--all-account`) also includes unowned resources;
 untagged resources still cannot honestly be classified as Hacksaws-owned.
-`--details` adds dependency lookups. Explicit `--created` or `--adopted` filters
-still narrow an `--all` scan. `--wide` changes only the table presentation.
-Human progress is sent to stderr after a short delay, while JSON remains one
-quiet final envelope.
+`--details` adds dependency lookups. Explicit `--created`, `--adopted`, or
+`--legacy` filters still narrow an `--all` scan. `--wide` changes only the table
+presentation. Human progress is sent to stderr after a short delay, while JSON
+remains one quiet final envelope.
 
 ```shell
 hacksaws cleanup "*ServiceBuzz*" --policies --profile admin --dry-run
@@ -28,8 +28,12 @@ hacksaws remote cleanup --smoke-run RUN_ID --profile admin --yes
 ```
 
 Patterns are case-insensitive fnmatch expressions and are ORed. Type and origin
-filters narrow that selection. `--smoke` and `--smoke-run` are additional AND
-filters. `--all` conflicts with patterns and never grants dependency consent.
+filters (`--created`, `--adopted`, `--legacy`) narrow that selection. Without an
+origin filter, cleanup considers created and adopted resources; resources
+identified as Hacksaws-owned before origin tracking are included only with an
+explicit `--legacy`, although `iam list` shows them by default. `--smoke` and
+`--smoke-run` are additional AND filters. `--all` conflicts with patterns and
+never grants dependency consent.
 
 Selected internal dependencies are ordered automatically: group grants, roles,
 then policies. Dependencies on retained resources require `--cascade`,

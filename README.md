@@ -222,9 +222,10 @@ hacksaws cleanup --smoke --profile admin --yes
 ```
 
 `--roles`, `--policies`, and `--group-grants` narrow resource types. `--created`
-and `--adopted` narrow ownership origin. Cross-retained dependencies require
-explicit `--cascade`, `--remove-boundaries`, or
-`--remove-from-instance-profiles` consent. `hacksaws iam cleanup` and
+and `--adopted` narrow ownership origin; cleanup includes resources identified
+as Hacksaws-owned before origin tracking only with an explicit `--legacy`.
+Cross-retained dependencies require explicit `--cascade`, `--remove-boundaries`,
+or `--remove-from-instance-profiles` consent. `hacksaws iam cleanup` and
 `hacksaws remote cleanup` use the same planner and executor.
 
 ## Log out safely
