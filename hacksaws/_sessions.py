@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -799,8 +800,70 @@ def _session_key(endpoint: _credential_source.CredentialSource) -> str:
     return f"{endpoint.credentials_file.parent.absolute()}::{endpoint.profile_name}"
 
 
+def _session_logout_hint(folder: Path, profile: str) -> str:
+    """Return the logout command that ends the session keyed ``FOLDER::PROFILE``.
+
+    Mirrors :func:`_logout_hint`: a ``~/.aws-NAME`` folder adds ``-n NAME``;
+    any other folder but ``~/.aws`` adds ``-d FOLDER``.
+    """
+    command = f"hacksaws logout {profile}"
+    location = _location_for_directory(folder)
+    if location is None:
+        command += f" -d {shlex.quote(str(folder.expanduser().absolute()))}"
+    elif location != "default":
+        command += f" -n {location}"
+    return command
+
+
+def _refuse_overlapping_session(
+    endpoint: _credential_source.CredentialSource, sessions: dict[str, Any]
+) -> None:
+    """Refuse a write to a config section another active session manages.
+
+    Session keys hold the credentials folder and profile, so a login under a
+    different credentials folder could otherwise rewrite the same
+    ``[profile NAME]`` section of a shared config file, and the two sessions'
+    logouts would then restore each other's values. ``endpoint`` is the bound
+    destination of a write command; any active (non-residue) session under a
+    different key whose recorded config file (compared as real paths) and
+    section match it raises before a file is touched. Re-login under the same
+    key is a normal refresh and is never refused.
+    """
+    own = _session_key(endpoint)
+    config = os.path.realpath(Path(endpoint.config_file).expanduser())
+    section = _section(endpoint.profile_name, config=True)
+    for key, record in sessions.items():
+        if key == own or not isinstance(record, dict):
+            continue
+        key_folder, _, key_profile = key.rpartition("::")
+        folder = Path(str(record.get("destination") or key_folder))
+        profile = str(record.get("profile") or key_profile)
+        try:
+            files = _recorded_files(record, folder)
+        except _configs.OperationalError:
+            continue  # That session's own commands report its invalid layout.
+        if (
+            files is None
+            or _section(profile, config=True) != section
+            or os.path.realpath(files[1]) != config
+        ):
+            continue
+        raise _configs.OperationalError(
+            f"Profile {endpoint.profile_name!r} in "
+            f"{_credential_source.display_path(Path(endpoint.config_file))} is "
+            "already managed by an active session using "
+            f"{_credential_source.display_path(files[0])}; run "
+            f"`{_session_logout_hint(folder, profile)}` (with the environment/flags "
+            "of that session) first."
+        )
+
+
 def _bind_endpoints(endpoints: _Endpoints) -> _Endpoints:
-    """Bind both endpoints to their active sessions' recorded files."""
+    """Bind both endpoints to their active sessions' recorded files.
+
+    A destination whose config section another active session manages is
+    refused (see :func:`_refuse_overlapping_session`).
+    """
     sessions = _state.load_sessions()
     source, source_warnings = _bind_to_session(
         endpoints.source, sessions.get(_session_key(endpoints.source))
@@ -808,6 +871,7 @@ def _bind_endpoints(endpoints: _Endpoints) -> _Endpoints:
     destination, destination_warnings = _bind_to_session(
         endpoints.destination, sessions.get(_session_key(endpoints.destination))
     )
+    _refuse_overlapping_session(destination, sessions)
     warnings = tuple(dict.fromkeys((*destination_warnings, *source_warnings)))
     return _Endpoints(source, destination, warnings)
 
@@ -2604,6 +2668,7 @@ def _assume_endpoints(args: Any) -> _Endpoints:
     destination, destination_warnings = _bind_to_session(
         destination, sessions.get(_session_key(destination))
     )
+    _refuse_overlapping_session(destination, sessions)
     endpoints = _Endpoints(
         source,
         destination,
@@ -4910,13 +4975,14 @@ def _rebase_managed_region(
 def profile_region_change(args: Any, *, clear: bool = False) -> dict[str, Any]:
     """Transactionally persist a profile region and rebase managed logout state."""
     endpoint, layout_warnings = _selected_profile_endpoint(args)
+    sessions = _state.load_sessions()
+    _refuse_overlapping_session(endpoint, sessions)
     directory = endpoint.credentials_file.parent.absolute()
     profile = endpoint.profile_name
     config_path = _config_file(directory)
     section = _section(profile, config=True)
     parser = _read_ini(config_path)
     current = parser.get(section, "region", fallback="").strip() or None
-    sessions = _state.load_sessions()
     key = f"{directory.absolute()}::{profile}"
     managed = sessions.get(key)
     if managed:

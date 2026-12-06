@@ -24,7 +24,9 @@ An active session is bound to the files recorded at login. If `AWS_CONFIG_FILE`,
 Hacksaws warns that the new file is ignored and keeps using the recorded one
 (shown as `(from active session)`). Run the `hacksaws logout` command named in
 the warning, then repeat the command to switch files, or restore the original
-environment. See
+environment. A login, `assume`, or `profile region set/clear` whose config
+section is "already managed by an active session" using another credentials file
+is refused before any file changes; run the logout it names first. See
 [Sessions are bound to their files](profiles-and-sessions.md#sessions-are-bound-to-their-files).
 
 ## `PackedPolicyTooLarge`
